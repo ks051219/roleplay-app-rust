@@ -1,0 +1,65 @@
+# ---- 密钥与凭证（收拢门禁：先拦这里）----
+.env
+*.env
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pepk
+keystore.properties
+
+# ---- Android / Gradle 构建产物 ----
+*.aab
+*.ap_
+*.dex
+*.hprof
+*.iml
+.gradle/
+build/
+android/.gradle/
+android/build/
+android/app/build/
+android/.idea/
+android/local.properties
+android/captures/
+.externalNativeBuild/
+.cxx/
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# ---- 本地数据库 / 运行时数据 ----
+*.db
+*.db-wal
+*.db-shm
+server/data/
+
+# ---- 本机工作区数据（含部署凭证、日志、临时包；不删，只是不入库）----
+.workbuddy/
+
+# ---- 杂项 ----
+*.log
+.DS_Store
+Thumbs.db
+
+# ---- 服务器凭证与本地运行配置 ----
+# 本地运行数据与密钥一律不入库（provider_keys.json 等由本机环境变量/手动配置提供）
+server-rust/data/*
+server/data/
+server-rust/target/
+
+# ---- GitHub 发布仓库：排除以下目录与根目录文件（NAS 主仓库不受影响）----
+/server/
+/docs/
+/ui-design/
+/scripts/
+/AGENTS.md
+/HANDOFF.md
+/TODO.md
+/代码审查报告.md
+/AUDIT_REPORT.md
+/DB_SCHEMA.sql

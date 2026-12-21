@@ -1,0 +1,9 @@
+{
+  "_comment": "抽取泛词表：作为 keywords 时视为无区分度的泛词，op 会被 rejected(generic_keyword)。可人工维护。",
+  "words": [
+    "角色", "用户", "记忆", "事情", "东西", "世界", "对话", "系统", "规定", "设定",
+    "人物", "内容", "信息", "情况", "问题", "回答", "消息", "聊天", "语言", "时间",
+    "one", "the", "and", "thing", "something", "person", "user", "system", "memory",
+    "world", "dialogue", "conversation", "character", "story", "plot"
+  ]
+}

@@ -1,0 +1,28 @@
+[package]
+name = "roleplay-server-rust"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axum = "0.7.9"
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "signal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+hmac = "0.12"
+sha2 = "0.10"
+pbkdf2 = "0.12"
+base64 = "0.22"
+rand = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+futures-util = "0.3"
+jni = "0.21"
+async-stream = "0.3"
+bytes = "1"
+unicode-normalization = "0.1"
+
+[lib]
+name = "roleplay_server_rust"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]

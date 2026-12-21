@@ -1,0 +1,22 @@
+{
+  "main": {
+    "type": "openai",
+    "base_url": "https://api.deepseek.com/v1",
+    "api_key_env": "MAIN_API_KEY",
+    "default_model": "deepseek-chat",
+    "timeout_s": 120,
+    "stream": true,
+    "supports_json_schema": false,
+    "max_tokens_field": "max_tokens"
+  },
+  "extractor": {
+    "type": "openai",
+    "base_url": "https://api.deepseek.com/v1",
+    "api_key_env": "EXTRACTOR_API_KEY",
+    "default_model": "deepseek-chat",
+    "timeout_s": 120,
+    "stream": false,
+    "supports_json_schema": false,
+    "max_tokens_field": "max_tokens"
+  }
+}
