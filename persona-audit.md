@@ -1,6 +1,6 @@
 # 人格系统现状审计包
 
-> **历史审计记录**（原始审计基线：Android `1.1.22-rusttest` / versionCode 36，2026-12-20 前后）。当前版本为 `1.0.8-beta-20261221`（versionCode 53，源码 `751cb06`，已安装、待真机/实模型验证）；此后已加入第 7 阶段（记忆证据只取角色原话 C7、提醒 C9、共享核心 `server_core.rs`、状态提示词外置 `prompt_modes.json` 等）与 A–E 修复。本审计中的行号、模块清单与结论代表审计当时状态，最新变化见 `开发手册.md` 第 13 章、`ARCHITECTURE.md` §17。
+> **历史审计记录**（原始审计基线：Android `1.1.22-rusttest` / versionCode 36，2026-12-20 前后）。当前版本为 `1.0.9-beta-20261221`（versionCode 54，源码 `a497fbc`，构建/发布提交 `854de16`，已安装、待真机/实模型验证）；此后已加入第 7 阶段（记忆证据只取角色原话 C7、提醒 C9、共享核心 `server_core.rs`、状态提示词外置 `prompt_modes.json` 等）、A–E 修复与非成人硬闸（`9c33052`，覆盖 C7 相关抽取候选口径的成人内容拦截）。本审计中的行号、模块清单与结论代表审计当时状态，最新变化见 `开发手册.md` 第 13 章、`ARCHITECTURE.md` §17。
 
 > 审计对象：`/root/workspace/roleplay-app-rust` 当前主线（Rust 后端 + Android 客户端）。  
 > 审计方式：只读源码、schema、脚本和文档；未运行真实模型，未读取真实用户聊天数据库。  
@@ -41,7 +41,7 @@
 | 评估 | [`run_smoke.sh`](server-rust/scripts/run_smoke.sh)、[`smoke_test.py`](server-rust/scripts/smoke_test.py)、[`mock_upstream.py`](server-rust/scripts/mock_upstream.py) | 冒烟测试、模拟上游、API/工作流断言 |
 | 安卓端 | [`ChatScreen.kt`](android/app/src/main/java/com/dragon/roleplay/ui/ChatScreen.kt)、[`StateDefsScreen.kt`](android/app/src/main/java/com/dragon/roleplay/ui/StateDefsScreen.kt)、[`GrowthScreen.kt`](android/app/src/main/java/com/dragon/roleplay/ui/GrowthScreen.kt) | 聊天、状态变量定义页、成长页、舞台与状态页交互 |
 
-审计时版本：Android `1.1.22-rusttest`，`versionCode 36`，包名 `com.dragon.roleplay.rusttest`（来源：[`build.gradle.kts`](android/app/build.gradle.kts)）。当前版本（2026-12-21 晚）：`1.0.8-beta-20261221`，`versionCode 53`；模块清单新增 `server_core.rs`（共享核心，`lib.rs`/`main.rs` 逐步只保留入口）与 `relations_api.rs` 等。
+审计时版本：Android `1.1.22-rusttest`，`versionCode 36`，包名 `com.dragon.roleplay.rusttest`（来源：[`build.gradle.kts`](android/app/build.gradle.kts)）。当前版本（2026-12-21 晚）：`1.0.9-beta-20261221`，`versionCode 54`；模块清单新增 `server_core.rs`（共享核心，`lib.rs`/`main.rs` 逐步只保留入口）、`relations_api.rs`、`adult_gate.rs`（非成人硬闸判定）等。
 
 ---
 

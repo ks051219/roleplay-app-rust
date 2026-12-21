@@ -1,13 +1,13 @@
 # Rust 服务端交付说明
 
-## 最新交付状态（2026-12-21 晚）
+## 最新交付状态（2026-12-21 晚 · 1.0.9）
 
-- 最新发布：`1.0.8-beta-20261221`（versionCode `53`；源码 HEAD `751cb06`；发布提交 `e4aae01`）。
-- 构建与单测（cbuild，profile `roleplay-v53-20261221`）：Rust `cargo test --locked --offline -- --test-threads=1` lib 276 + bin 275 = **551 passed / 0 failed**；`cargo build --release --target aarch64-linux-android --locked --offline` 成功；Android `:app:testDebugUnitTest :app:assembleDebug` **BUILD SUCCESSFUL**，172 tests / 28 XML / 0 failures（FROM-CACHE，Android 源码与 v52 相同）。
-- APK：**26,977,481 bytes**；md5 `6f0263d65189166bc92bb4181bf75165`；v2 debug 签名（证书 SHA-256 `34356fb9d1e06fea5d41bbf6badce5b59348ea94f75172d09bf48c3c91be2083`）；仅 `arm64-v8a`；包名 `com.dragon.roleplay.rusttest`；交付 `/sdcard/Download/DSH-Go/roleplay-single-v1.0.8-beta-20261221.apk` 与 `release/` 同名文件。
-- 手机安装：2026-12-21 19:46:38 安装成功（versionCode 53）；**尚未真机功能验证 / 实模型验证**。
-- 版本号：`android/version-code.txt = 54`（下一次构建用）；构建日志（构建机路径）：`/opt/android-build/roleplay-v53-rust-20261221/` 与 `/opt/android-build/logs/roleplay-v53-20261221-20261221-194236.log`。
-- 历史交付记录（1.0.5 v50 / 1.0.6 v51 / 1.0.7 v52 等）见下方各历史小节与 `../docs/交付清单-整改与修复实现审查-20261221.md`。
+- 最新发布：`1.0.9-beta-20261221`（versionCode `54`；源码 HEAD `a497fbc`；构建/发布提交 `854de16`）。含非成人硬闸（`9c33052`：关闭成人内容时输入前拦截、历史过滤、配置化非成人指令、输出兜底不落露骨内容；覆盖普通聊天/重新生成/群聊/舞台/主动消息/摘要/手动+自动日记/角色初稿；主动消息和自动日记冷却；Android 设置关全局后收起锁定）与 Android 中文兜底（`a497fbc`）。
+- 构建与单测：Rust lib 302 + bin 301 = **603 passed / 0 failed**（server-rust 与 `643e232` 无差异，复用上轮结果）；Android `:app:testDebugUnitTest :app:assembleDebug` **BUILD SUCCESSFUL**，**174 tests / 28 XML / 0 failures / 0 errors / 0 skipped**（本轮实际执行，非 FROM-CACHE）。
+- APK：**27,008,437 bytes**；md5 `3ec3b1d7a7848c23218a93c1e74b3554`；v2 debug 签名；仅 `arm64-v8a`；包名 `com.dragon.roleplay.rusttest`；交付 `/sdcard/Download/DSH-Go/roleplay-single-v1.0.9-beta-20261221.apk` 与 `release/` 同名文件。
+- 手机安装：2026-12-21 20:37:01 安装成功（versionCode 54）；**尚未真机功能验证 / 实模型验证**。
+- 版本号：`android/version-code.txt = 55`（下一次构建用）；TODO.md 未勾选 8 条，第 124 条为“非成人硬闸修复（待真机验证）”。
+- 历史交付记录（1.0.5 v50 / 1.0.6 v51 / 1.0.7 v52 / 1.0.8 v53 等）见下方历史状态与各历史小节。
 
 
 ## 启动
@@ -51,7 +51,13 @@ MAIN_API_KEY=... EXTRACTOR_API_KEY=... \
 - 抽取 worker 端到端：聊天 done 返回 extraction_job_id，worker 写入记忆并绑定 turn
 - 人格聚合 job 端到端：生成 persona_profiles.version=1 和 persona_items
 
-## 最新验证（2026-12-21 晚 · 1.0.8-beta-20261221 / v53）
+## 最新验证（2026-12-21 晚 · 1.0.9-beta-20261221 / v54）
+- Rust 单测：lib 302 + bin 301 = **603 passed / 0 failed**（server-rust 与 `643e232` 无差异，复用上轮结果）。
+- Android 单测：**174 tests / 28 XML / 0 failures / 0 errors / 0 skipped**（本轮实际执行，非 FROM-CACHE）；BUILD SUCCESSFUL。
+- APK 27,008,437 bytes，md5 `3ec3b1d7a7848c23218a93c1e74b3554`，v2 debug 签名，仅 arm64-v8a；已交付并安装（2026-12-21 20:37:01，versionCode 54）；version-code 55。
+- 真机功能验证与实模型验证**尚未进行**（非成人硬闸与 Android 中文兜底待真机验证）。
+
+## 历史验证（2026-12-21 19:46 · 1.0.8-beta-20261221 / v53）
 - Rust 单测（HEAD `751cb06`）：lib 276 + bin 275 = 551 passed / 0 failed（cbuild `roleplay-v53-rust-20261221`）。
 - Android 单测：`BUILD SUCCESSFUL`，172 tests / 28 XML / 0 failures（本次 FROM-CACHE，Android 源码与 v52 相同）。
 - APK 已交付并安装（19:46:38，versionCode 53）；真机功能验证与实模型验证**尚未进行**。

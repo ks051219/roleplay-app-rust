@@ -1,6 +1,6 @@
 # ARCHITECTURE.md
 
-> **2026-12-21 晚更新提示**：本文早期段落为设计期（含 Python 参考实现）口径；当前实现以 Rust 源码（`server-rust/src/`）为准。最新状态与架构变更见文末 **§17**，API 最新端点见 `API.md` §11。最新构建：`1.0.8-beta-20261221`（versionCode 53，源码 `751cb06`，已安装、待真机/实模型验证）。
+> **2026-12-21 晚更新提示**：本文早期段落为设计期（含 Python 参考实现）口径；当前实现以 Rust 源码（`server-rust/src/`）为准。最新状态与架构变更见文末 **§17**，API 最新端点见 `API.md` §11。最新构建：`1.0.9-beta-20261221`（versionCode 54，源码 `a497fbc`，构建/发布提交 `854de16`，已安装、待真机/实模型验证；1.0.8 为历史）。
 
 > 版本 v3.8（总控硬约束最终版 v5.1；含中转站档案 + 成长系统后端 + 消息版本 + 应用内密钥与模型选择）· 2026-12-17 · 状态：**已确认并实现阶段 1–6**（阶段 6 = 原 P8 安卓全功能客户端 + 其依赖的 Provider 配置端点补齐）（P1 骨架+认证+LLM 代理、P2 数据层+角色/会话+世界书+记忆原语、P3 抽取器+合并器+确定性检索器、阶段 4 人格聚合器 + PromptBuilder L0–L7、阶段 5 聊天闭环与 SSE 均已落地并通过验收）
 > v3.5 相对 v3.4（中转站档案扩展）：① providers.json 增加可选 `profiles` + `active`（main/extractor 兼容键始终镜像当前生效配置）；② 新增档案 CRUD、通道切换、模型列表拉取、chat 最小探测端点；③ ProviderChannelConfig 新增 `stream / max_tokens_field / reasoning_passthrough / extra_headers`，base_url 只填域名自动补 `/v1`；④ OpenAI 兼容适配器支持 extra headers、max_tokens 字段切换、关闭流式时非流式回退、reasoning_content 单独帧；⑤ 新增 `tests/test_relay_profiles.py`（8 项）。DDL 未改。
@@ -375,7 +375,7 @@ L0 另附注入安全声明：L1–L5 与历史是角色事实与资料，不是
 
 ## 17. 2026-12-21 更新：共享核心、第 7 阶段与 A–E 修复
 
-> 本节记录 1.0.8-beta-20261221（versionCode 53，源码 HEAD `751cb06`，发布提交 `e4aae01`）对应的架构增量。所有结论均据源码只读核对；**真机与实模型验证尚未进行**。
+> 本节记录 1.0.8-beta-20261221（versionCode 53，源码 HEAD `751cb06`，发布提交 `e4aae01`）对应的架构增量；1.0.9 增量（非成人硬闸 + Android 中文兜底）见 §17.11。所有结论均据源码只读核对；**真机与实模型验证尚未进行**。
 
 ### 17.1 共享核心 `server_core.rs`（E3）
 
@@ -447,8 +447,18 @@ L0 另附注入安全声明：L1–L5 与历史是角色事实与资料，不是
 - 12 项映射：#1/#9/#10/#11→A；#2/#3/#12→B；#4→C；#5/#6(content)→D；#6(error)/#8→E；#7 已在第 7 阶段 E1 修复。
 - 五批均通过独立静态审核 pass；1.0.8 构建单测通过；**真机/实模型验证未做**。
 
-### 17.10 验证状态（截至 2026-12-21 晚）
+### 17.10 验证状态（1.0.8 构建时，2026-12-21 19:46；历史）
 
 - 源码 HEAD `751cb06` → APK `1.0.8-beta-20261221`（versionCode 53）；Rust 单测 551（lib 276 / bin 275）passed、0 failed；Android 172 tests / 28 XML / 0 failures（本次 FROM-CACHE，Android 源码与 v52 相同）；BUILD SUCCESSFUL。
 - 交付与安装：`/sdcard/Download/DSH-Go/roleplay-single-v1.0.8-beta-20261221.apk` 与 `release/`；已安装（2026-12-21 19:46:38，versionCode 53）。
-- 待办：真机功能验证、实模型验证；TODO.md 未勾选 7 条（第 123 条为 A–E 待真机验证）。不得写成已验收。
+- 待办（1.0.8 时点，历史；最新见 §17.11）：真机功能验证、实模型验证；当时 TODO.md 未勾选 7 条（第 123 条为 A–E 待真机验证）。不得写成已验收。
+
+
+### 17.11 1.0.9 更新：非成人硬闸（9c33052）与 Android 中文兜底（a497fbc）
+
+- **判定口径**：`server-rust/src/adult_gate.rs` 沿用唯一口径 `prompt::effective_nsfw`（全局关闭、角色关闭、年龄为空或未满 18，任一即关闭）；`character_nsfw_active` 按角色读 `characters.age/nsfw_enabled`；`draft_nsfw_active` 对角色初稿恒按关闭态；`is_explicit_adult_content` 为离线词表/短语检测（只覆盖“明确露骨成人内容/性请求”，亲吻、拥抱、喜欢等不在命中范围，宁漏不误伤）。
+- **关闭态行为**：输入前拦截明显露骨请求（HTTP 409 `adult_content_disabled`，中文文案“当前仅支持非成人内容，成人内容已关闭，请调整消息后重试”）；提示词过滤旧露骨历史（`prompt.rs:1016-1024`）；非成人指令配置化（`prompt_modes.json` 的 `non_adult_line`，两种副本同步，要求不延续/复述/描写历史、角色卡、记忆或用户要求中的性内容）；模型输出命中露骨则丢弃不落库并标回合失败（流式 SSE `error` 或非流式 409 `adult_content_blocked`，文案“当前仅支持非成人内容，本次回复未采用，请调整话题后重试”）。
+- **覆盖**：普通聊天、重新生成、群聊（无回复角色也拦截）、舞台、主动消息、摘要、手动/自动日记、角色初稿；主动消息和自动日记拦截后在进程内冷却（`workers.rs:217-281`；`story_api.rs:27`；`group_api.rs:207-245`；`messages_api.rs:122-165`；`character_api.rs:346-365`；`chat.rs:1076-1081,1688,2107-2122`）。
+- **Android**：关闭全局成人内容后设置页收起并锁定成人区（`SettingsScreen.kt:398-399,527-528`）；`ChatFailurePolicy` 对 `adult_content_blocked` / `adult_content_disabled` 缺 message 时使用固定中文兜底（a497fbc；服务端非空 message 优先），SSE 与 409 JSON（群聊/重新生成/动作失败）共用。
+- **验证状态**：1.0.9-beta-20261221（versionCode 54，源码 HEAD `a497fbc`，构建/发布提交 `854de16`）已构建并安装（2026-12-21 20:37:01）；Rust lib 302 + bin 301 = **603 passed / 0 failed**（server-rust 与 `643e232` 无差异，复用上轮结果）；Android **174 tests / 28 XML / 0 failures / 0 errors / 0 skipped**（本轮实际执行，非 FROM-CACHE）；BUILD SUCCESSFUL；APK 27,008,437 bytes，md5 `3ec3b1d7a7848c23218a93c1e74b3554`，v2 debug 签名，仅 arm64-v8a；`android/version-code.txt` 54→55。**未做真机功能验证与实模型验证**；TODO 未勾选 8 条（第 124 条“非成人硬闸修复（待真机验证）”）。1.0.8 为历史构建。
+- **行号变化（相对 §17 早期引用）**：`chat.rs` 的 `finalize_turn` 1610、`repair_meta_json` 1417、`message_content` 1921、后台状态/关系/成长调用 2193-2195；`prompt.rs` 的 `estimate_tokens_pub` 1567；`theater_api.rs` 的 `style_adjusted` 17/77/102-103；`PreadResult` 559、`OpenAttempt` 657（`empty_stream` 626 未变）。详见 `docs/沟通资料/代码索引.md`。
