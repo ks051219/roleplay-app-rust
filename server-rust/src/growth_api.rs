@@ -267,8 +267,8 @@ pub(crate) async fn update_adult_growth_after_turn(state: &AppState, cid: &str, 
         let db = state.db_path.clone(); let cid1 = cid.to_string(); let chat1 = chat_id.to_string(); let turn1 = turn_id.to_string();
         match tokio::task::spawn_blocking(move || -> Option<(Vec<String>, usize, String, String, String, String)> {
             let conn = open_conn(&db).ok()?;
-            let (age, nsfw_enabled): (Option<i64>, i64) = conn.query_row("SELECT age, COALESCE(nsfw_enabled,0) FROM characters WHERE id=?", params![cid1], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok()??;
-            if !crate::prompt::effective_nsfw(&conn, nsfw_enabled != 0, age) { return None; }
+            // 仅小剧场 + 有效成人开关 + 破甲非 off 才允许成人成长抽取；普通聊天/破甲关直接 return。
+            if !crate::prompt::adult_prompt_active(&conn, Some(&chat1), &cid1) { return None; }
             let (rel_raw, train_raw, heart_raw): (String, String, String) = conn.query_row("SELECT relation_stage, training_stage, COALESCE(heart_defense_stage,'戒备') FROM characters WHERE id=?", params![cid1], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok()?;
             let axes = load_growth_axes(&conn, &cid1);
             let (_, _, _, gi) = growth_axis_indices(&conn, &cid1, &axes, &rel_raw, &train_raw, &heart_raw);
@@ -360,7 +360,7 @@ pub async fn set_guide_progress(State(state): State<AppState>, headers: HeaderMa
     let value = db_task(&state, move |conn| {
         require_char(&conn, &cid)?;
         let (age, nsfw_enabled): (Option<i64>, i64) = conn.query_row("SELECT age, nsfw_enabled FROM characters WHERE id=?", params![cid], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        if !crate::prompt::effective_nsfw(&conn, nsfw_enabled != 0, age) { return Err(ApiError::new(StatusCode::CONFLICT, "nsfw_required", "需要先开启 18+ 才能设置攻略进度")); }
+        if !crate::prompt::effective_nsfw(&conn, nsfw_enabled != 0, age) { return Err(ApiError::new(StatusCode::CONFLICT, "nsfw_required", "深度内容开启后才能设置攻略进度")); }
         let axes = load_growth_axes(&conn, &cid);
         let guide_names = axis_stage_names(&axes, "guide");
         let want_idx = guide_names.iter().position(|n| n == &stage).ok_or_else(|| ApiError::validation("invalid guide stage"))?;
@@ -431,10 +431,17 @@ pub async fn set_relation(State(state): State<AppState>, headers: HeaderMap, Axu
     if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "stage" | "user_relation")) {
         return Err(ApiError::validation(format!("unknown field: {k}")));
     }
-    let stage_val = obj.get("stage").ok_or_else(|| ApiError::validation("stage is required"))?;
-    let stage = stage_val.as_str().ok_or_else(|| ApiError::validation("stage must be a string"))?.to_string();
-    if stage.is_empty() || stage.chars().count() > 16 { return Err(ApiError::validation("stage length must be 1..16")); }
-    if !STAGES.contains(&stage.as_str()) { return Err(ApiError::validation("invalid relation stage")); }
+    // stage 可选：只传 user_relation 时仅修改标签，不读取也不写入 relation_stage/relation_score；
+    // 传 stage 时保持原有校验与阶段推进逻辑，兼容旧调用。
+    let stage: Option<String> = match obj.get("stage") {
+        None => None,
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| ApiError::validation("stage must be a string"))?.to_string();
+            if s.is_empty() || s.chars().count() > 16 { return Err(ApiError::validation("stage length must be 1..16")); }
+            if !STAGES.contains(&s.as_str()) { return Err(ApiError::validation("invalid relation stage")); }
+            Some(s)
+        }
+    };
     let user_relation: Option<String> = match obj.get("user_relation") {
         None => None,
         Some(v) => {
@@ -443,18 +450,40 @@ pub async fn set_relation(State(state): State<AppState>, headers: HeaderMap, Axu
             Some(s.trim().to_string())
         }
     };
+    if stage.is_none() && user_relation.is_none() {
+        return Err(ApiError::validation("stage or user_relation is required"));
+    }
     let value = db_task(&state, move |mut conn| {
         require_char(&conn, &cid)?;
         let _persona_guard = crate::compat::PERSONA_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let old_stage: String = tx.query_row("SELECT relation_stage FROM characters WHERE id=?", params![cid], |r| r.get(0))?;
-        let seed_json: String = tx.query_row("SELECT seed_json FROM characters WHERE id=?", params![cid], |r| r.get(0))?;
-        let mut seed: Value = serde_json::from_str(&seed_json).unwrap_or_else(|_| json!({}));
-        if !seed.is_object() { seed = json!({}); }
-        if let Some(ur) = user_relation { seed["user_relation"] = json!(ur); }
-        let now = now_utc();
-        if old_stage != stage { let floor = THRESHOLDS[STAGES.iter().position(|s| *s == stage).unwrap_or(0)]; tx.execute("UPDATE characters SET relation_stage=?, relation_score=?, seed_json=?, updated_at=? WHERE id=?", params![stage, floor, serde_json::to_string(&seed).unwrap_or_else(|_| "{}".into()), now, cid])?; }
-        else { tx.execute("UPDATE characters SET seed_json=?, updated_at=? WHERE id=?", params![serde_json::to_string(&seed).unwrap_or_else(|_| "{}".into()), now, cid])?; }
+        match stage {
+            Some(stage) => {
+                let old_stage: String = tx.query_row("SELECT relation_stage FROM characters WHERE id=?", params![cid], |r| r.get(0))?;
+                let seed_json: String = tx.query_row("SELECT seed_json FROM characters WHERE id=?", params![cid], |r| r.get(0))?;
+                let mut seed: Value = serde_json::from_str(&seed_json).unwrap_or_else(|_| json!({}));
+                if !seed.is_object() { seed = json!({}); }
+                if let Some(ur) = user_relation.as_deref() { seed["user_relation"] = json!(ur); }
+                let now = now_utc();
+                if old_stage != stage {
+                    let floor = THRESHOLDS[STAGES.iter().position(|s| *s == stage).unwrap_or(0)];
+                    tx.execute("UPDATE characters SET relation_stage=?, relation_score=?, seed_json=?, updated_at=? WHERE id=?",
+                        params![stage, floor, serde_json::to_string(&seed).unwrap_or_else(|_| "{}".into()), now, cid])?;
+                } else {
+                    tx.execute("UPDATE characters SET seed_json=?, updated_at=? WHERE id=?",
+                        params![serde_json::to_string(&seed).unwrap_or_else(|_| "{}".into()), now, cid])?;
+                }
+            }
+            None => {
+                // 只改标签路径：完全不查询/更新 relation_stage 与 relation_score。
+                let seed_json: String = tx.query_row("SELECT seed_json FROM characters WHERE id=?", params![cid], |r| r.get(0))?;
+                let mut seed: Value = serde_json::from_str(&seed_json).unwrap_or_else(|_| json!({}));
+                if !seed.is_object() { seed = json!({}); }
+                if let Some(ur) = user_relation.as_deref() { seed["user_relation"] = json!(ur); }
+                tx.execute("UPDATE characters SET seed_json=?, updated_at=? WHERE id=?",
+                    params![serde_json::to_string(&seed).unwrap_or_else(|_| "{}".into()), now_utc(), cid])?;
+            }
+        }
         let view = growth_view(&tx, &cid)?;
         tx.commit()?;
         Ok(view)
@@ -1117,11 +1146,11 @@ pub async fn branch_personality(State(state): State<AppState>, headers: HeaderMa
         require_char(&conn, &cid)?;
         let _persona_guard = crate::compat::PERSONA_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let (name, age, nsfw, seed_json, rel_stage, train_stage, rel_score, train_score, story_days, active_days, last_date, gender): (String,Option<i64>,i64,String,String,String,f64,f64,f64,f64,Option<String>,String) = tx.query_row("SELECT name,age,nsfw_enabled,seed_json,relation_stage,training_stage,relation_score,training_score,story_days,active_days,last_active_date,COALESCE(gender,'女') FROM characters WHERE id=?", params![cid], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?,r.get(11)?)))?;
+        let (name, age, nsfw, seed_json, rel_stage, train_stage, rel_score, train_score, story_days, active_days, last_date, gender, post_history): (String,Option<i64>,i64,String,String,String,f64,f64,f64,f64,Option<String>,String,String) = tx.query_row("SELECT name,age,nsfw_enabled,seed_json,relation_stage,training_stage,relation_score,training_score,story_days,active_days,last_active_date,COALESCE(gender,'女'),COALESCE(post_history_instructions,'') FROM characters WHERE id=?", params![cid], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?,r.get(11)?,r.get(12)?)))?;
         let new_cid = new_id("chr"); let now = now_utc(); let new_name: String = format!("{name}·分支").chars().take(40).collect();
         let (_pid, _ver, items) = crate::compat::latest_persona_items(&tx, &cid)?;
-        tx.execute("INSERT INTO characters(id,name,gender,created_at,updated_at,age,nsfw_enabled,seed_json,relation_stage,training_stage,relation_score,training_score,story_days,active_days,last_active_date) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            params![new_cid, new_name, gender, now, now, age, nsfw, seed_json, rel_stage, train_stage, rel_score, train_score, story_days, active_days, last_date])?;
+        tx.execute("INSERT INTO characters(id,name,gender,created_at,updated_at,age,nsfw_enabled,seed_json,relation_stage,training_stage,relation_score,training_score,story_days,active_days,last_active_date,post_history_instructions) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![new_cid, new_name, gender, now, now, age, nsfw, seed_json, rel_stage, train_stage, rel_score, train_score, story_days, active_days, last_date, post_history])?;
         let version = if items.is_empty() { 0 } else { crate::compat::write_persona_profile(&tx, &new_cid, &items)? };
         tx.commit()?;
         Ok(json!({"character_id": new_cid, "name": new_name, "persona_version": version, "source_character_id": cid}))
@@ -2040,6 +2069,100 @@ mod tests {
         assert_eq!(report["goal_counts"]["total"].as_i64(), Some(2));
         assert_eq!(report["average_active_goal_progress"].as_f64(), Some(20.0));
         assert!(report["highlights"].as_array().unwrap().iter().any(|h| h.as_str().map(|s| s.contains("当前关系阶段：「熟悉」")).unwrap_or(false)));
+    }
+
+    #[tokio::test]
+    async fn set_relation_without_stage_only_updates_user_relation_and_preserves_legacy_stage() {
+        let db = TempDb::new();
+        let state = db.state();
+        let headers = auth_headers(&state);
+        {
+            let conn = db.conn();
+            insert_char(
+                &conn, "legacy", "旧角色", Some(25), false,
+                &json!({"identity":"学生","user_relation":"旧标签"}), "乱写", "未服",
+            );
+            conn.execute(
+                "UPDATE characters SET relation_score=?, updated_at=? WHERE id='legacy'",
+                params![33.25f64, "2026-01-01T00:00:00.000Z"],
+            ).unwrap();
+        }
+        let only_relation: Result<Json<Value>, axum::extract::rejection::JsonRejection> =
+            Ok(Json(json!({"user_relation": "  新搭档  "})));
+        let Json(view) = set_relation(
+            State(state.clone()), headers.clone(), AxumPath("legacy".into()), only_relation,
+        ).await.unwrap();
+        assert_eq!(view["user_relation"].as_str(), Some("新搭档"));
+        {
+            let conn = db.conn();
+            let (stage, score, seed_json): (String, f64, String) = conn.query_row(
+                "SELECT relation_stage, relation_score, seed_json FROM characters WHERE id='legacy'",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).unwrap();
+            assert_eq!(stage, "乱写", "只改标签不得修正或改动旧关系阶段");
+            assert_eq!(score, 33.25, "只改标签不得改动关系分数");
+            let seed: Value = serde_json::from_str(&seed_json).unwrap();
+            assert_eq!(seed["user_relation"].as_str(), Some("新搭档"));
+            assert_eq!(seed["identity"].as_str(), Some("学生"));
+        }
+
+        let clear_relation: Result<Json<Value>, axum::extract::rejection::JsonRejection> =
+            Ok(Json(json!({"user_relation": ""})));
+        let Json(cleared) = set_relation(
+            State(state.clone()), headers.clone(), AxumPath("legacy".into()), clear_relation,
+        ).await.unwrap();
+        assert_eq!(cleared["user_relation"].as_str(), Some(""));
+        {
+            let conn = db.conn();
+            let (stage, score): (String, f64) = conn.query_row(
+                "SELECT relation_stage, relation_score FROM characters WHERE id='legacy'",
+                [], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!(stage, "乱写");
+            assert_eq!(score, 33.25);
+        }
+
+        let long_only: Result<Json<Value>, axum::extract::rejection::JsonRejection> =
+            Ok(Json(json!({"user_relation": "关".repeat(81)})));
+        assert_eq!(
+            set_relation(State(state.clone()), headers.clone(), AxumPath("legacy".into()), long_only)
+                .await.unwrap_err().status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        );
+
+        // 旧路径：传入 stage 时仍校验并更新阶段/分数，可同时更新标签。
+        {
+            let conn = db.conn();
+            insert_char(
+                &conn, "legacy-stage", "旧角色2", Some(25), false,
+                &json!({"identity":"学生","user_relation":"原标签"}), "初识", "未服",
+            );
+        }
+        let with_stage: Result<Json<Value>, axum::extract::rejection::JsonRejection> =
+            Ok(Json(json!({"stage": "熟悉", "user_relation": "搭档"})));
+        let Json(staged) = set_relation(
+            State(state.clone()), headers.clone(), AxumPath("legacy-stage".into()), with_stage,
+        ).await.unwrap();
+        assert_eq!(staged["relation_stage"].as_str(), Some("熟悉"));
+        assert_eq!(staged["user_relation"].as_str(), Some("搭档"));
+        {
+            let conn = db.conn();
+            let (stage, score, seed_json): (String, f64, String) = conn.query_row(
+                "SELECT relation_stage, relation_score, seed_json FROM characters WHERE id='legacy-stage'",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).unwrap();
+            assert_eq!(stage, "熟悉");
+            assert_eq!(score, 6.0);
+            let seed: Value = serde_json::from_str(&seed_json).unwrap();
+            assert_eq!(seed["user_relation"].as_str(), Some("搭档"));
+        }
+        let bad_stage: Result<Json<Value>, axum::extract::rejection::JsonRejection> =
+            Ok(Json(json!({"stage":"陌生"})));
+        assert_eq!(
+            set_relation(State(state.clone()), headers.clone(), AxumPath("legacy".into()), bad_stage)
+                .await.unwrap_err().status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        );
     }
 
     #[tokio::test]
@@ -3708,4 +3831,21 @@ mod tests {
         assert!(DETECT_SYSTEM_PROMPT.contains("\"intensity\""));
         assert!(DETECT_SYSTEM_PROMPT.contains("{\"events\":[]}"));
     }
+
+    #[tokio::test]
+    async fn branch_personality_copies_post_history_instructions() {
+        let db = TempDb::new();
+        let state = db.state();
+        let headers = auth_headers(&state);
+        {
+            let conn = db.conn();
+            insert_char(&conn, "c1", "阿甲", Some(25), true, &json!({"identity":"学生","traits":["温柔"],"anchors":["温柔"]}), "初识", "未服");
+            conn.execute("UPDATE characters SET post_history_instructions=? WHERE id='c1'", params!["【PHI分支】原文保留  "]).unwrap();
+        }
+        let Json(v) = branch_personality(State(state.clone()), headers, AxumPath("c1".into())).await.unwrap();
+        let new_cid = v["character_id"].as_str().unwrap().to_string();
+        let copied: String = db.conn().query_row("SELECT post_history_instructions FROM characters WHERE id=?", params![new_cid], |r| r.get(0)).unwrap();
+        assert_eq!(copied, "【PHI分支】原文保留  ", "人格分支的新角色应复制 PHI 原文（含首尾空白）");
+    }
+
 }

@@ -445,6 +445,69 @@ where
     chat_completion_failover_candidates(&candidates, timeout_cap, build_payload).await
 }
 
+/// 仅当上游 4xx 明确属于“消息结构/role 被拒”（HTTP 400/422 且错误文本同时包含 role 或 system
+/// 与结构拒绝词）时，才允许一次 PHI 合并回退；认证失败(401/403)、429、5xx、invalid model /
+/// invalid message content 等普通 400 均不重试。
+pub(crate) fn should_retry_phi_fallback(err: &ApiError) -> bool {
+    if err.code != "upstream_4xx" { return false; }
+    let msg = err.message.to_ascii_lowercase();
+    let status_ok = msg.contains("http 400") || msg.contains("http 422");
+    let topic = msg.contains("role") || msg.contains("system");
+    let rejected = msg.contains("not allowed") || msg.contains("not supported") || msg.contains("unsupported")
+        || msg.contains("invalid") || msg.contains("must be") || msg.contains("only")
+        || msg.contains("unrecognized") || msg.contains("unexpected") || msg.contains("unknown")
+        || msg.contains("cannot") || msg.contains("can't") || msg.contains("not permitted");
+    status_ok && topic && rejected
+}
+
+fn is_stream_options_rejection(detail: &str) -> bool {
+    let l = detail.to_ascii_lowercase();
+    l.contains("stream_options") && ["unknown", "unsupported", "not supported", "not allowed", "invalid",
+        "unrecognized", "unexpected", "extra field", "extra_forbidden"].iter().any(|k| l.contains(k))
+}
+
+/// 仅当上游 400/422 明确表示 stream_options 不被支持时才在外层重试（仅 PHI 尾部路径，
+/// 因为非 PHI 路径由流式候选循环内部处理，互斥避免同一候选发出超过一次额外请求）。
+pub(crate) fn should_retry_stream_options(err: &ApiError) -> bool {
+    if err.code != "upstream_4xx" { return false; }
+    let msg = err.message.to_ascii_lowercase();
+    (msg.contains("http 400") || msg.contains("http 422")) && is_stream_options_rejection(&msg)
+}
+
+/// 非流式兼容封装：优先使用带末尾 PHI system 的原始 messages；若网关明确以 400/422 拒绝消息结构/role，
+/// 则把所有非首条 system（含末尾 PHI）合并进最后一条 user 消息后重试一次（不重复注入；共享同一总截止时间，
+/// 不把总等待翻倍；合并后重估 token，超当前输入预算返回 prompt_budget_exceeded；重试再次失败保留首次错误）。
+pub(crate) async fn chat_completion_with_phi_fallback<F>(
+    channel_name: &str,
+    timeout_cap: Option<std::time::Duration>,
+    messages: &[Value],
+    input_budget: Option<i64>,
+    build_payload: F,
+) -> Result<(Value, ProviderChannel), ApiError>
+where
+    F: Fn(&ProviderChannel, &[Value]) -> Value + Send + Sync,
+{
+    let candidates = resolve_provider_candidates(channel_name)?;
+    let deadline = failover_deadline(Instant::now(), timeout_cap);
+    match chat_completion_failover_candidates_with_deadline(&candidates, deadline, |ch| build_payload(ch, messages)).await {
+        Ok(v) => Ok(v),
+        Err(first_err) => {
+            if should_retry_phi_fallback(&first_err) {
+                match crate::prompt::phi_fallback_messages(messages, input_budget) {
+                    Ok(Some(fallback_messages)) => {
+                        match chat_completion_failover_candidates_with_deadline(&candidates, deadline, |ch| build_payload(ch, &fallback_messages)).await {
+                            Ok(v) => Ok(v),
+                            Err(_second) => Err(first_err),
+                        }
+                    }
+                    Ok(None) => Err(first_err),
+                    Err(budget_err) => Err(budget_err),
+                }
+            } else { Err(first_err) }
+        }
+    }
+}
+
 pub(crate) async fn chat_completion_failover_candidates<F>(
     candidates: &[ProviderChannel],
     timeout_cap: Option<Duration>,
@@ -676,12 +739,13 @@ where
     F: Fn(&ProviderChannel) -> Value,
 {
     let deadline = failover_deadline(Instant::now(), timeout_cap);
-    open_stream_upstream_candidates_with_deadline(candidates, deadline, build_payload).await
+    open_stream_upstream_candidates_with_deadline(candidates, deadline, true, build_payload).await
 }
 
 async fn open_stream_upstream_candidates_with_deadline<F>(
     candidates: &[ProviderChannel],
     deadline: Instant,
+    allow_internal_stream_options_retry: bool,
     build_payload: F,
 ) -> Result<LockedUpstream, ApiError>
 where
@@ -718,8 +782,11 @@ where
         let url = format!("{}/chat/completions", candidate.base_url.trim_end_matches('/'));
         let mut payload = build_payload(candidate);
         apply_thinking_disabled(&mut payload, candidate);
-        // 仅在流式请求带 stream_options；若上游 400/422 明确不接受，则去掉该字段对同一候选重试一次。
-        let mut allow_stream_options_retry = candidate.stream && payload.get("stream_options").is_some();
+        // 仅在流式请求带 stream_options 且不含末尾 PHI 时，允许因“明确不支持 stream_options”的 400/422
+        // 去掉该字段对同一候选重试一次；含末尾 PHI 的消息路径与 PHI 4xx 回退互斥（由外层统一只重试一次）。
+        let has_trailing_phi = payload.get("messages").and_then(Value::as_array)
+            .map(|msgs| crate::prompt::trailing_post_history(msgs).is_some()).unwrap_or(false);
+        let mut allow_stream_options_retry = allow_internal_stream_options_retry && candidate.stream && payload.get("stream_options").is_some() && !has_trailing_phi;
         let attempt = 'transport: loop {
             let remaining = match remaining_failover_budget(deadline, Instant::now()) {
                 Some(left) => left,
@@ -794,15 +861,28 @@ where
                     continue 'candidate;
                 }
             };
-            if let OpenAttempt::HttpError(resp) = &attempt {
-                if allow_stream_options_retry && matches!(resp.status().as_u16(), 400 | 422) {
-                    allow_stream_options_retry = false;
-                    payload = build_payload(candidate);
-                    apply_thinking_disabled(&mut payload, candidate);
-                    if let Some(obj) = payload.as_object_mut() { obj.remove("stream_options"); }
-                    continue 'transport;
+            let attempt = match attempt {
+                OpenAttempt::HttpError(resp) if allow_stream_options_retry && matches!(resp.status().as_u16(), 400 | 422) => {
+                    let status = resp.status().as_u16();
+                    let detail = match remaining_failover_budget(deadline, Instant::now()) {
+                        Some(left) => match tokio::time::timeout(left, upstream_http_detail(resp, &key)).await {
+                            Ok(detail) => detail,
+                            Err(_) => format!("HTTP {status}"),
+                        },
+                        None => format!("HTTP {status}"),
+                    };
+                    if is_stream_options_rejection(&detail) {
+                        allow_stream_options_retry = false;
+                        payload = build_payload(candidate);
+                        apply_thinking_disabled(&mut payload, candidate);
+                        if let Some(obj) = payload.as_object_mut() { obj.remove("stream_options"); }
+                        continue 'transport;
+                    }
+                    // 非 stream_options 的 400/422：不重试，保持既有 4xx 立即返回语义。
+                    return Err(ApiError::new(StatusCode::BAD_GATEWAY, "upstream_4xx", format!("Upstream provider returned {detail}")));
                 }
-            }
+                other => other,
+            };
             break 'transport attempt;
         };
         match attempt {
@@ -922,16 +1002,23 @@ fn build_stream_payload(channel: &ProviderChannel, messages: &[Value], temperatu
     payload
 }
 
+#[derive(Debug)]
 struct PreparedTurn {
     turn_id: String,
     user_message_id: String,
     chat_id: String,
     seq: i64,
     messages: Vec<Value>,
-    /// A3：本轮实际允许的回复长度上限（放不下提示词时自动缩短，最低 256）。
+    /// 本轮实际允许的回复长度上限（C：始终等于用户设置的请求值，不再静默缩短）。
     max_tokens: i64,
     /// 本轮是否处于成人开启态（唯一口径 effective_nsfw）；关闭态用于输入拦截与输出兜底。
     nsfw_active: bool,
+    /// C：本轮有效总预算（提示词 + 回复长度）；提示词预算不足时自动提升，供 PHI 回退复用。
+    input_budget: i64,
+    /// 非小剧场会话启用离线词表输入/输出硬闸；小剧场无论成人开关如何都不做词表硬闸。
+    word_gate_active: bool,
+    /// 角色名：用于清洗助手正文行首“角色名/昵称+冒号”前缀。
+    character_name: String,
 }
 
 
@@ -1045,16 +1132,19 @@ pub(crate) async fn generate_and_store_theater_opening(state: &AppState, charact
     let chat = chat_id.to_string();
     let cid_for_prompt = cid.clone();
     let chat_for_prompt = chat.clone();
-    let (messages, effective_max) = tokio::task::spawn_blocking(move || -> Result<(Vec<Value>, i64), ApiError> {
+    let (messages, effective_max, effective_prompt_budget, character_name) = tokio::task::spawn_blocking(move || -> Result<(Vec<Value>, i64, i64, String), ApiError> {
         let conn = open_conn(&db_path)?;
+        let character_name: String = conn.query_row("SELECT name FROM characters WHERE id=?", params![cid_for_prompt], |r| r.get(0))?;
         let history = recent_normal_history(&conn, &cid_for_prompt, 20)?;
         let instruction = "请根据你们最近的普通聊天记录，自然开启舞台的第一幕。以角色自己的口吻写一段开场白，直接进入情境；开场白要自然写出时间、地点和 1–2 处环境氛围（光线、声音、气味、温度或物件），与动作和情绪融合；不要复述聊天记录，不要解释规则，不要提到舞台、系统、玩家或AI。正文只写开场白。";
-        crate::prompt::build_messages_with_effective_budget(&conn, &cid_for_prompt, Some(&chat_for_prompt), instruction, &history, "story", true, "auto", Some(8000), Some(800), &[])
+        let (messages, effective_max, effective_prompt_budget) = crate::prompt::build_messages_with_effective_budget_detail(&conn, &cid_for_prompt, Some(&chat_for_prompt), instruction, &history, "story", true, "auto", Some(8000), Some(800), &[])?;
+        Ok((messages, effective_max, effective_prompt_budget, character_name))
     }).await.map_err(|_| ApiError::internal())??;
-    let (body, _channel) = chat_completion_failover("main", None, |channel| {
+    let opening_input_budget = (effective_prompt_budget - effective_max).max(0);
+    let (body, _channel) = chat_completion_with_phi_fallback("main", None, &messages, Some(opening_input_budget), |channel, msgs| {
         let mut payload = json!({
             "model": channel.default_model,
-            "messages": &messages,
+            "messages": msgs,
             "stream": false,
             "temperature": 0.8,
         });
@@ -1062,8 +1152,9 @@ pub(crate) async fn generate_and_store_theater_opening(state: &AppState, charact
         payload
     }).await.map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "opening_failed", "开场白生成失败，请重试"))?;
     let raw = body.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("message")).and_then(|m| m.get("content")).and_then(message_content).unwrap_or_default();
-    let (cleaned, structured) = parse_reply_meta(&raw, "story", true, "auto");
-    let content: String = cleaned.trim().chars().take(4000).collect();
+    let (cleaned, structured) = parse_reply_meta_with_name(&raw, "story", true, "auto", &character_name);
+    let cleaned = strip_assistant_name_prefixes(cleaned.trim(), &character_name);
+    let content: String = cleaned.chars().take(4000).collect();
     if content.is_empty() {
         return Err(ApiError::new(StatusCode::BAD_GATEWAY, "opening_failed", "开场白生成失败，请重试"));
     }
@@ -1072,14 +1163,8 @@ pub(crate) async fn generate_and_store_theater_opening(state: &AppState, charact
     let db_path = state.db_path.clone();
     tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
         let mut conn = open_conn(&db_path)?;
-        // 成人关闸（关闭态）：开场白也是可见角色回复；命中明确露骨内容时丢弃、不落库。
-        let nsfw_active = crate::adult_gate::character_nsfw_active(&conn, &cid)?;
-        if !nsfw_active
-            && (crate::adult_gate::is_explicit_adult_content(&raw_for_check)
-                || crate::adult_gate::is_explicit_adult_content(&content))
-        {
-            return Err(crate::adult_gate::adult_content_blocked_error());
-        }
+        // 1.0.9 离线关键词硬闸已停用：开场白不再按词表丢弃，边界由提示词（小剧场成人开关）约束。
+        let _ = &raw_for_check;
         let tx = conn.transaction()?;
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM messages WHERE chat_id = ?", params![chat], |row| row.get(0))?;
         if count > 0 { return Ok(()); }
@@ -1118,15 +1203,15 @@ fn prepare_turn(
     directives: &[String],
 ) -> Result<PreparedTurn, ApiError> {
     let mut tx = conn.transaction()?;
-    let char_row: Option<(Option<i64>, i64)> = tx
-        .query_row("SELECT age, nsfw_enabled FROM characters WHERE id = ?", params![character_id], |row| {
-            Ok((row.get(0)?, row.get(1)?))
+    let char_row: Option<(String, Option<i64>, i64)> = tx
+        .query_row("SELECT name, age, nsfw_enabled FROM characters WHERE id = ?", params![character_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })
         .optional()?;
-    let Some((age, nsfw_enabled)) = char_row else {
+    let Some((character_name, age, nsfw_enabled)) = char_row else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "character_not_found", "Character not found"));
     };
-    let nsfw_active = crate::prompt::effective_nsfw(&tx, nsfw_enabled != 0, age);
+    let _ = (age, nsfw_enabled);
     let chat_id = if let Some(sid) = session_id {
         let row: Option<(String, String, String)> = tx
             .query_row(
@@ -1142,14 +1227,11 @@ fn prepare_turn(
             return Err(ApiError::new(StatusCode::NOT_FOUND, "theater_not_found", "Theater session not found"));
         }
         if theater_status != "active" {
-            return Err(ApiError::new(StatusCode::CONFLICT, "theater_ended", "Theater session has ended（舞台已结束，无法继续发送）"));
+            return Err(ApiError::new(StatusCode::CONFLICT, "theater_ended", "Theater session has ended（小剧场已结束，无法继续发送）"));
         }
         tx.execute("UPDATE chats SET updated_at=? WHERE id=?", params![utc_now(), sid])?;
         sid.to_string()
     } else {
-        if (mode == "intimate" || mode == "afterglow") && !nsfw_active {
-            return Err(ApiError::new(StatusCode::CONFLICT, "sfw_mode", "亲密剧情仅在 18+ 模式下可用"));
-        }
         match crate::tools_api::active_chat_id(&tx, character_id)? {
             Some(id) => id,
             None => {
@@ -1164,6 +1246,20 @@ fn prepare_turn(
             }
         }
     };
+    // 成人只允许在小剧场：只有 chats.kind='theater' 且 effective_nsfw 开启才允许成人模式；普通聊天 intimate/afterglow 拒绝。
+    // 统一口径：小剧场 + 有效成人开关 + 破甲强度非 off 才允许成人模式；普通聊天/关闭态/破甲关闭拒绝。
+    let adult_prompt_active = crate::prompt::adult_prompt_active(&tx, Some(&chat_id), character_id);
+    if (mode == "intimate" || mode == "afterglow") && !adult_prompt_active {
+        return Err(ApiError::new(StatusCode::CONFLICT, "sfw_mode", "该剧情模式仅在小剧场且深度内容（表达强度非关闭）开启时可用"));
+    }
+    let nsfw_active = adult_prompt_active;
+    let chat_kind: String = tx
+        .query_row("SELECT kind FROM chats WHERE id=?", params![chat_id], |row| row.get(0))
+        .unwrap_or_default();
+    // A：只对非小剧场会话恢复输入词表硬闸；小剧场（成人开/关）永不做离线词表拦截。
+    if chat_kind != "theater" && crate::adult_gate::is_explicit_adult_content(content) {
+        return Err(crate::adult_gate::adult_content_disabled_error());
+    }
     let duplicate: Option<String> = tx
         .query_row(
             "SELECT turn_id FROM messages WHERE chat_id = ? AND client_msg_id = ?",
@@ -1214,7 +1310,6 @@ fn prepare_turn(
             Some((role, clean))
         }
     }).collect();
-    let chat_kind: String = tx.query_row("SELECT kind FROM chats WHERE id = ?", params![chat_id], |row| row.get(0)).unwrap_or_default();
     let history = if chat_kind == "theater" {
         let mut combined = recent_normal_history(&tx, character_id, 20)?;
         combined.extend(history);
@@ -1222,12 +1317,90 @@ fn prepare_turn(
     } else { history };
     // 导演备注 / 自动快捷回复只在舞台里生效；普通聊天即使传了也忽略。
     let effective_directives: &[String] = if chat_kind == "theater" { directives } else { &[] };
-    let (messages, effective_max_tokens) = crate::prompt::build_messages_with_effective_budget(
+    let (messages, effective_max_tokens, effective_prompt_budget) = crate::prompt::build_messages_with_effective_budget_detail(
         &tx, character_id, Some(&chat_id), content, &history, mode, options_enabled, hook_mode,
         Some(prompt_budget), Some(main_max_tokens), effective_directives,
     )?;
+    let input_budget = (effective_prompt_budget - effective_max_tokens).max(0);
     tx.commit()?;
-    Ok(PreparedTurn { turn_id, user_message_id, chat_id, seq, messages, max_tokens: effective_max_tokens, nsfw_active })
+    let word_gate_active = chat_kind != "theater";
+    Ok(PreparedTurn { turn_id, user_message_id, chat_id, seq, messages, max_tokens: effective_max_tokens, nsfw_active, input_budget, word_gate_active, character_name })
+}
+
+/// 从角色名保守派生常见昵称：原名、末字重复 2–4 次（单字名字也适用）。
+/// 不派生“小/阿+末字”，避免“李姐→小姐、王哥→小哥、张姨→小姨”等普通称谓被误删。
+/// 不加入“她/老板”等通用称谓；全部为空白时返回空列表。
+pub(crate) fn assistant_name_aliases(char_name: &str) -> Vec<String> {
+    let name = char_name.trim();
+    if name.is_empty() { return Vec::new(); }
+    let chars: Vec<char> = name.chars().collect();
+    let mut out: Vec<String> = vec![name.to_string()];
+    if let Some(last) = chars.last().copied() {
+        if last.is_alphanumeric() {
+            for n in 2..=4 {
+                out.push(std::iter::repeat(last).take(n).collect());
+            }
+        }
+    }
+    out.retain(|a| !a.trim().is_empty());
+    out.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+    out.dedup();
+    out
+}
+
+fn assistant_name_targets(char_name: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    for alias in assistant_name_aliases(char_name) {
+        targets.push(format!("{alias}："));
+        targets.push(format!("{alias}:"));
+    }
+    targets
+}
+
+/// 去掉单行行首（保留行首空白缩进）匹配到的角色名/昵称+冒号（中英文冒号）前缀；其余正文与空白原样保留。
+pub(crate) fn strip_assistant_name_prefixes(text: &str, char_name: &str) -> String {
+    if text.is_empty() || char_name.trim().is_empty() { return text.to_string(); }
+    let aliases = assistant_name_aliases(char_name);
+    if aliases.is_empty() { return text.to_string(); }
+    let mut out = String::with_capacity(text.len());
+    for segment in text.split_inclusive('\n') {
+        let (line, ending) = if let Some(rest) = segment.strip_suffix("\r\n") {
+            (rest, "\r\n")
+        } else if let Some(rest) = segment.strip_suffix('\n') {
+            (rest, "\n")
+        } else {
+            (segment, "")
+        };
+        let ws_len = line.char_indices().find(|(_, c)| !c.is_whitespace()).map(|(i, _)| i).unwrap_or(line.len());
+        let (leading, rest) = line.split_at(ws_len);
+        let mut stripped = false;
+        for alias in &aliases {
+            if let Some(after) = rest.strip_prefix(alias.as_str()) {
+                let mut chars_after = after.char_indices();
+                if let Some((idx, ch)) = chars_after.next() {
+                    if ch == ':' || ch == '：' {
+                        out.push_str(leading);
+                        out.push_str(&after[idx + ch.len_utf8()..]);
+                        stripped = true;
+                    }
+                }
+                if stripped { break; }
+            }
+        }
+        if !stripped { out.push_str(line); }
+        out.push_str(ending);
+    }
+    out
+}
+
+enum StreamNameDecision { NeedMore, Keep, Strip }
+
+fn stream_name_decision(pending: &str, targets: &[String]) -> StreamNameDecision {
+    let trimmed = pending.trim_start_matches(|c: char| c.is_whitespace());
+    if trimmed.is_empty() { return StreamNameDecision::NeedMore; }
+    if targets.iter().any(|t| trimmed.starts_with(t.as_str())) { return StreamNameDecision::Strip; }
+    if targets.iter().any(|t| t.starts_with(trimmed)) { return StreamNameDecision::NeedMore; }
+    StreamNameDecision::Keep
 }
 
 fn stream_visible_prefix(raw: &str) -> &str {
@@ -1517,19 +1690,19 @@ fn is_unquoted_literal(chars: &[char], i: usize) -> Option<(&'static str, usize)
 }
 
 /// 当前生效的内容模式（F7）：off / standard / strong，用于日志核对设置是否真的生效。
-fn log_content_mode(db_path: &std::path::Path, character_id: &str) -> String {
+fn log_content_mode(db_path: &std::path::Path, character_id: &str, chat_id: &str) -> String {
     let Ok(conn) = open_conn(db_path) else { return "unknown".to_string(); };
     let mode: String = conn.query_row("SELECT value FROM app_settings WHERE key='nsfw_jailbreak_mode'", [], |r| r.get(0))
         .unwrap_or_else(|_| "standard".to_string());
-    let flags: Option<(Option<i64>, i64)> = conn.query_row(
-        "SELECT age, nsfw_enabled FROM characters WHERE id=?", params![character_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    ).optional().ok().flatten();
-    let Some((age, enabled)) = flags else { return "unknown".to_string(); };
-    if crate::prompt::effective_nsfw(&conn, enabled != 0, age) { mode } else { "off".to_string() }
+    if crate::prompt::adult_prompt_active(&conn, Some(chat_id), character_id) { mode } else { "off".to_string() }
 }
 
 pub(crate) fn parse_reply_meta(raw: &str, mode: &str, options_enabled: bool, hook_mode: &str) -> (String, Value) {
+    parse_reply_meta_with_name(raw, mode, options_enabled, hook_mode, "")
+}
+
+/// 与 `parse_reply_meta` 相同，但额外按角色名/昵称清洗 structured.messages 的每个元素（保留其它字段）。
+pub(crate) fn parse_reply_meta_with_name(raw: &str, mode: &str, options_enabled: bool, hook_mode: &str, character_name: &str) -> (String, Value) {
     let start = raw.find("<<<META");
     if let Some(start) = start {
         let raw_visible = raw[..start].trim_end().to_string();
@@ -1558,7 +1731,9 @@ pub(crate) fn parse_reply_meta(raw: &str, mode: &str, options_enabled: bool, hoo
             for key in ["actions", "messages", "options"] {
                 let list = map.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
                 let cleaned = list.into_iter().filter_map(|v| v.as_str().map(str::to_string))
-                    .map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                    .map(|s| s.trim().to_string())
+                    .map(|s| if key == "messages" { strip_assistant_name_prefixes(&s, character_name).trim().to_string() } else { s })
+                    .filter(|s| !s.is_empty())
                     .take(if key == "actions" { 8 } else if key == "messages" { 4 } else { 4 })
                     .map(|s| Value::String(s.chars().take(if key == "messages" { 300 } else { 120 }).collect()))
                     .collect::<Vec<_>>();
@@ -1675,17 +1850,17 @@ struct StreamGuard {
     hook_mode: String,
     tracker: std::sync::Arc<std::sync::Mutex<String>>,
     completed: bool,
-    /// 关闭态下断开/取消时，命中的露骨半截内容不得写入 messages。
-    nsfw_active: bool,
+    /// A：非小剧场会话取消/断开时，命中明确露骨内容的半截文本不落库；小剧场保持原样。
+    word_gate_active: bool,
+    character_name: String,
 }
 impl Drop for StreamGuard {
     fn drop(&mut self) {
         if self.completed { return; }
         let raw = self.tracker.lock().map(|s| s.clone()).unwrap_or_default();
-        let (visible, structured) = parse_reply_meta(&raw, &self.mode, self.options_enabled, &self.hook_mode);
-        let mut visible = visible.trim().to_string();
-        // 成人关闸（关闭态）：客户端断开/取消时，已流出的露骨半截内容也不得落库。
-        if !self.nsfw_active && crate::adult_gate::is_explicit_adult_content(&raw) {
+        let (visible, structured) = parse_reply_meta_with_name(&raw, &self.mode, self.options_enabled, &self.hook_mode, &self.character_name);
+        let mut visible = strip_assistant_name_prefixes(visible.trim(), &self.character_name);
+        if self.word_gate_active && crate::adult_gate::is_explicit_adult_content(&raw) {
             visible.clear();
         }
         if let Ok(mut conn) = open_conn(&self.db_path) {
@@ -1792,6 +1967,10 @@ struct StreamConsumer {
     ended: bool,
     usage: StreamUsage,
     tracker: std::sync::Arc<std::sync::Mutex<String>>,
+    /// 小剧场实时流式过滤：当前角色名与行首候选缓冲（为空时保持旧行为）。
+    character_name: String,
+    stream_filter_pending: String,
+    stream_filter_decided: bool,
 }
 
 impl StreamConsumer {
@@ -1808,7 +1987,14 @@ impl StreamConsumer {
             ended: false,
             usage: StreamUsage::default(),
             tracker,
+            character_name: String::new(),
+            stream_filter_pending: String::new(),
+            stream_filter_decided: false,
         }
+    }
+
+    fn set_character_name(&mut self, name: String) {
+        self.character_name = name;
     }
 
     fn apply_usage(&mut self, usage: StreamUsage) {
@@ -1830,9 +2016,10 @@ impl StreamConsumer {
         let next = {
             let safe_len = stream_visible_prefix(&self.raw_all).len();
             if safe_len > self.emitted_len {
-                let delta = self.raw_all[self.emitted_len..safe_len].to_string();
+                let raw_delta = self.raw_all[self.emitted_len..safe_len].to_string();
                 self.emitted_len = safe_len;
-                Some(delta)
+                let delta = self.filter_stream_delta(&raw_delta);
+                if delta.is_empty() { None } else { Some(delta) }
             } else {
                 None
             }
@@ -1843,6 +2030,58 @@ impl StreamConsumer {
         } else {
             Vec::new()
         }
+    }
+
+    /// 小剧场实时流式保留原输出，但在行首缓冲候选中过滤“角色名/昵称+冒号”；
+    /// 未确定不是前缀前不抢先下发，避免“娜”先流出后再删。普通聊天仍由缓冲+最终清洗保证安全。
+    fn filter_stream_delta(&mut self, text: &str) -> String {
+        if self.character_name.trim().is_empty() { return text.to_string(); }
+        let targets = assistant_name_targets(&self.character_name);
+        let mut out = String::new();
+        for ch in text.chars() {
+            if self.stream_filter_decided {
+                out.push(ch);
+                if ch == '\n' {
+                    self.stream_filter_decided = false;
+                    self.stream_filter_pending.clear();
+                }
+                continue;
+            }
+            if ch == '\n' {
+                if !self.stream_filter_pending.is_empty() {
+                    out.push_str(&strip_assistant_name_prefixes(&self.stream_filter_pending, &self.character_name));
+                    self.stream_filter_pending.clear();
+                }
+                out.push('\n');
+                continue;
+            }
+            self.stream_filter_pending.push(ch);
+            match stream_name_decision(&self.stream_filter_pending, &targets) {
+                StreamNameDecision::NeedMore => {}
+                StreamNameDecision::Keep => {
+                    out.push_str(&self.stream_filter_pending);
+                    self.stream_filter_pending.clear();
+                    self.stream_filter_decided = true;
+                }
+                StreamNameDecision::Strip => {
+                    out.push_str(&strip_assistant_name_prefixes(&self.stream_filter_pending, &self.character_name));
+                    self.stream_filter_pending.clear();
+                    self.stream_filter_decided = true;
+                }
+            }
+        }
+        out
+    }
+
+    /// 流结束时把未决的行首候选按“无冒号则不视为前缀”吐出，避免吞掉末尾正文。
+    fn flush_stream_filter(&mut self) -> Vec<Value> {
+        if self.stream_filter_pending.is_empty() { return Vec::new(); }
+        let pending = std::mem::take(&mut self.stream_filter_pending);
+        self.stream_filter_decided = false;
+        let delta = strip_assistant_name_prefixes(&pending, &self.character_name);
+        if delta.is_empty() { return Vec::new(); }
+        self.delta_seq += 1;
+        vec![json!({"seq": self.delta_seq, "text": delta})]
     }
 
     fn consume_frame(&mut self, frame: UpFrame) -> Vec<Value> {
@@ -2014,13 +2253,15 @@ pub async fn send_message(
     let user_message_id = prepared.user_message_id.clone();
     let seq = prepared.seq;
     let messages = prepared.messages.clone();
-    let nsfw_active = prepared.nsfw_active;
-    // A3：提示词放不下时 build_messages 会自动缩短本轮回复长度；上游请求必须使用生效后的 max_tokens。
+    // C：回复长度不再缩短，上游请求使用用户请求的 max_tokens；PHI 回退复用提示词阶段实际生效的输入预算。
     let max_tokens = prepared.max_tokens;
+    let stream_input_budget = prepared.input_budget;
+    let word_gate_active = prepared.word_gate_active;
+    let character_name = prepared.character_name.clone();
 
     let event_stream = async_stream::stream! {
         let raw_tracker = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-        let mut guard = StreamGuard { db_path: state_for_stream.db_path.clone(), turn_id: turn_id.clone(), character_id: character_id.clone(), chat_id: chat_id.clone(), mode: mode.clone(), options_enabled, hook_mode: hook_mode.clone(), tracker: raw_tracker.clone(), completed: false, nsfw_active };
+        let mut guard = StreamGuard { db_path: state_for_stream.db_path.clone(), turn_id: turn_id.clone(), character_id: character_id.clone(), chat_id: chat_id.clone(), mode: mode.clone(), options_enabled, hook_mode: hook_mode.clone(), tracker: raw_tracker.clone(), completed: false, word_gate_active, character_name: character_name.clone() };
         yield Ok::<Bytes, Infallible>(sse_event("turn_start", &json!({
             "turn_id": turn_id, "user_message_id": user_message_id, "chat_id": chat_id, "seq": seq
         })));
@@ -2030,12 +2271,46 @@ pub async fn send_message(
         chat_log("send", &[
             ("turn_id", turn_id.clone()), ("chat_id", chat_id.clone()), ("mode", mode.clone()),
             ("model", candidates[0].default_model.clone()), ("prompt_tokens", estimated_prompt_tokens.to_string()),
-            ("max_tokens", max_tokens.to_string()), ("content_mode", log_content_mode(&state_for_stream.db_path, &character_id)),
+            ("max_tokens", max_tokens.to_string()), ("content_mode", log_content_mode(&state_for_stream.db_path, &character_id, &chat_id)),
         ]);
-        let failover_budget = resolve_failover_budget(None);
-        let locked = match open_stream_upstream_candidates(&candidates, Some(failover_budget), |ch| {
+        let stream_deadline = failover_deadline(Instant::now(), None);
+        // 每个候选最多一次额外请求：仅当错误明确为 role/system 结构拒绝（合并 PHI）或 stream_options 不支持
+        // （仅含末尾 PHI 路径，内层已互斥跳过）时重试一次；两次共享同一截止时间；再次失败保留首次错误。
+        let mut locked_result = open_stream_upstream_candidates_with_deadline(&candidates, stream_deadline, true, |ch| {
             build_stream_payload(ch, &messages, temperature, max_tokens, generation.as_ref())
-        }).await {
+        }).await;
+        if let Err(first_err) = locked_result {
+            let mut retried: Option<Result<LockedUpstream, ApiError>> = None;
+            let mut budget_error: Option<ApiError> = None;
+            if should_retry_phi_fallback(&first_err) {
+                match crate::prompt::phi_fallback_messages(&messages, Some(stream_input_budget)) {
+                    Ok(Some(fallback_messages)) => {
+                        // PHI 回退调用禁止内部再叠加 stream_options 重试，保证该候选总请求最多 2 次。
+                        retried = Some(open_stream_upstream_candidates_with_deadline(&candidates, stream_deadline, false, |ch| {
+                            build_stream_payload(ch, &fallback_messages, temperature, max_tokens, generation.as_ref())
+                        }).await);
+                    }
+                    Ok(None) => {}
+                    Err(e) => budget_error = Some(e),
+                }
+            } else if should_retry_stream_options(&first_err) && crate::prompt::trailing_post_history(&messages).is_some() {
+                retried = Some(open_stream_upstream_candidates_with_deadline(&candidates, stream_deadline, false, |ch| {
+                    let mut payload = build_stream_payload(ch, &messages, temperature, max_tokens, generation.as_ref());
+                    if let Some(obj) = payload.as_object_mut() { obj.remove("stream_options"); }
+                    payload
+                }).await);
+            }
+            locked_result = if let Some(e) = budget_error {
+                Err(e)
+            } else {
+                match retried {
+                    Some(Ok(v)) => Ok(v),
+                    Some(Err(_second)) => Err(first_err),
+                    None => Err(first_err),
+                }
+            };
+        }
+        let locked = match locked_result {
             Ok(v) => v,
             Err(err) => {
                 let code = err.code;
@@ -2065,17 +2340,31 @@ pub async fn send_message(
             }).await;
         }
         let mut consumer = StreamConsumer::new(locked.finish_reason.clone(), raw_tracker.clone());
+        consumer.set_character_name(character_name.clone());
         consumer.apply_usage(locked.usage);
+        // 非小剧场（word_gate_active）必须先缓冲全部 delta，等最终露骨/截断检查通过后
+        // 再一次性下发聚合 delta；命中错误时丢弃缓冲，绝不把露骨或半截文本提前发给客户端。
+        // 小剧场保持原实时流式下发。
+        let mut buffered_delta_events: Vec<Value> = Vec::new();
         let initial_events = consumer.start(locked.first_delta.clone(), locked.pending.clone());
-        for event in initial_events {
-            yield Ok(sse_event("delta", &event));
+        if word_gate_active {
+            buffered_delta_events.extend(initial_events);
+        } else {
+            for event in initial_events {
+                yield Ok(sse_event("delta", &event));
+            }
         }
         if let Some(mut byte_stream) = locked.stream {
             while !consumer.ended {
                 match byte_stream.next().await {
                     Some(Ok(chunk)) => {
-                        for event in consumer.feed_chunk(&chunk) {
-                            yield Ok(sse_event("delta", &event));
+                        let events = consumer.feed_chunk(&chunk);
+                        if word_gate_active {
+                            buffered_delta_events.extend(events);
+                        } else {
+                            for event in events {
+                                yield Ok(sse_event("delta", &event));
+                            }
                         }
                     }
                     Some(Err(_)) => {
@@ -2084,12 +2373,25 @@ pub async fn send_message(
                         break;
                     }
                     None => {
-                        for event in consumer.finish_at_eof() {
-                            yield Ok(sse_event("delta", &event));
+                        let events = consumer.finish_at_eof();
+                        if word_gate_active {
+                            buffered_delta_events.extend(events);
+                        } else {
+                            for event in events {
+                                yield Ok(sse_event("delta", &event));
+                            }
                         }
                         break;
                     }
                 }
+            }
+        }
+        let flushed_events = consumer.flush_stream_filter();
+        if word_gate_active {
+            buffered_delta_events.extend(flushed_events);
+        } else {
+            for event in flushed_events {
+                yield Ok(sse_event("delta", &event));
             }
         }
         let stream_error = consumer.stream_error;
@@ -2099,18 +2401,17 @@ pub async fn send_message(
         // （#8：CJK 1 字 1 token，连续非 CJK 4 字符 1 token）。
         let prompt_tokens = consumer.usage.prompt_tokens.unwrap_or(estimated_prompt_tokens).max(0);
         let completion_tokens_effective = consumer.usage.completion_tokens;
-        let (visible, structured) = parse_reply_meta(&raw_all, &mode, options_enabled, &hook_mode);
+        let (visible, structured) = parse_reply_meta_with_name(&raw_all, &mode, options_enabled, &hook_mode, &character_name);
+        let visible = strip_assistant_name_prefixes(&visible, &character_name);
         // E1（第7项）：done 事件与落库共用同一个 completion_tokens（优先上游真实值，无则按 raw_all 的同一估算口径）。
         let completion_tokens = completion_tokens_effective.unwrap_or_else(|| crate::prompt::estimate_tokens_pub(&raw_all));
-        // 成人关闸（关闭态）：模型最终可见回复（含 META/选项等模型全文）仍命中明确露骨内容时整条丢弃；
-        // 不写入 messages、不保留失败原文，turns 标 failed + adult_content_blocked，不触发状态/记忆/成长更新。
-        if !nsfw_active && crate::adult_gate::is_explicit_adult_content(&raw_all) {
+        // A：只对非小剧场会话恢复最终输出词表硬闸；小剧场无论成人开关如何都不做词表硬闸。
+        if word_gate_active && crate::adult_gate::is_explicit_adult_content(&raw_all) {
             chat_log("adult_content_blocked", &[
                 ("turn_id", turn_id.clone()),
-                ("content_mode", log_content_mode(&state_for_stream.db_path, &character_id)),
                 ("visible_chars", visible.chars().count().to_string()),
+                ("ms", started.elapsed().as_millis().to_string()),
             ]);
-            // 只落一条固定中文失败占位（不含露骨原文）：回合 failed、历史过滤排除，客户端刷新后仍可长按该占位重新生成。
             let message_id = finalize_turn(&state_for_stream, turn_id.clone(), character_id.clone(), chat_id.clone(),
                 "failed", crate::adult_gate::ADULT_BLOCKED_MESSAGE.to_string(),
                 json!({"reply_failed": crate::adult_gate::ADULT_BLOCKED_CODE}),
@@ -2124,8 +2425,9 @@ pub async fn send_message(
             })));
             return;
         }
-        if stream_error || visible.trim().is_empty() {
-            let error_code = if stream_error { "bad_response" } else { "upstream_bad_response" };
+        // 先处理上游流错误（即便是空正文 + length，也属于流错误优先于截断）。
+        if stream_error {
+            let error_code = "bad_response";
             chat_log("failed", &[
                 ("turn_id", turn_id.clone()), ("error_code", error_code.to_string()),
                 ("visible_chars", visible.chars().count().to_string()),
@@ -2137,7 +2439,46 @@ pub async fn send_message(
                 started.elapsed().as_millis() as i64).await.ok().and_then(|(mid, _)| mid);
             guard.completed = true;
             yield Ok(sse_event("error", &json!({
-                "code": error_code, "message": if stream_error { "Upstream stream failed" } else { "模型没有返回正文" },
+                "code": error_code, "message": "Upstream stream failed",
+                "turn_id": turn_id, "partial_message_id": message_id, "retryable": true
+            })));
+            return;
+        }
+        // C：上游明确返回 finish_reason=length 说明回复达到长度上限，不能当正常 done 静默保存半句；
+        // 先于空正文判断（空正文 + length 也必须返回 response_truncated，而非 upstream_bad_response）。
+        // 标 failed + response_truncated、不触发状态/记忆/成长更新，并返回明确中文错误供客户端提示。
+        if finish_reason == "length" {
+            chat_log("response_truncated", &[
+                ("turn_id", turn_id.clone()),
+                ("visible_chars", visible.chars().count().to_string()),
+                ("ms", started.elapsed().as_millis().to_string()),
+            ]);
+            let message_id = finalize_turn(&state_for_stream, turn_id.clone(), character_id.clone(), chat_id.clone(),
+                "failed", visible.clone(), structured.clone(), Some("response_truncated".to_string()), prompt_tokens,
+                completion_tokens, started.elapsed().as_millis() as i64).await.ok().and_then(|(mid, _)| mid);
+            guard.completed = true;
+            yield Ok(sse_event("error", &json!({
+                "code": "response_truncated",
+                "message": "回复达到长度上限，内容未写完，请重新生成或调大最大回复长度",
+                "turn_id": turn_id, "partial_message_id": message_id, "retryable": false
+            })));
+            return;
+        }
+        // 无流错误且非 length 的空正文才按模型没有返回正文处理。
+        if visible.trim().is_empty() {
+            let error_code = "upstream_bad_response";
+            chat_log("failed", &[
+                ("turn_id", turn_id.clone()), ("error_code", error_code.to_string()),
+                ("visible_chars", visible.chars().count().to_string()),
+                ("ms", started.elapsed().as_millis().to_string()),
+            ]);
+            let message_id = finalize_turn(&state_for_stream, turn_id.clone(), character_id.clone(), chat_id.clone(),
+                "failed", visible.clone(), structured.clone(), Some(error_code.to_string()), prompt_tokens,
+                completion_tokens,
+                started.elapsed().as_millis() as i64).await.ok().and_then(|(mid, _)| mid);
+            guard.completed = true;
+            yield Ok(sse_event("error", &json!({
+                "code": error_code, "message": "模型没有返回正文",
                 "turn_id": turn_id, "partial_message_id": message_id, "retryable": true
             })));
             return;
@@ -2146,7 +2487,7 @@ pub async fn send_message(
         // 不触发状态/记忆/成长更新，后续提示词历史会排除该回复。
         if is_out_of_character_reply(&visible) {
             chat_log("out_of_character", &[
-                ("turn_id", turn_id.clone()), ("content_mode", log_content_mode(&state_for_stream.db_path, &character_id)),
+                ("turn_id", turn_id.clone()), ("content_mode", log_content_mode(&state_for_stream.db_path, &character_id, &chat_id)),
                 ("visible_chars", visible.chars().count().to_string()),
             ]);
             let mut failed_structured = structured.clone();
@@ -2166,6 +2507,7 @@ pub async fn send_message(
             return;
         }
         let visible_chars = visible.chars().count();
+        let visible_for_delta = if word_gate_active { visible.clone() } else { String::new() };
         match finalize_turn(&state_for_stream, turn_id.clone(), character_id.clone(), chat_id.clone(),
             "done", visible, structured.clone(), None, prompt_tokens, completion_tokens,
             started.elapsed().as_millis() as i64).await {
@@ -2184,6 +2526,10 @@ pub async fn send_message(
                 let state_snapshot = crate::state_api::pending_state_snapshot(&state_for_stream, &character_id, &chat_id).await;
                 if !character_id.is_empty() && !chat_id.is_empty() {
                     // 状态、关系与成长更新放入后台执行，不再阻塞完成通知（失败仍静默忽略）。
+                    let adult_growth = match open_conn(&state_for_stream.db_path) {
+                        Ok(conn) => crate::prompt::adult_prompt_active(&conn, Some(&chat_id), &character_id),
+                        Err(_) => false,
+                    };
                     let bg_state = state_for_stream.clone();
                     let bg_character = character_id.clone();
                     let bg_chat = chat_id.clone();
@@ -2192,8 +2538,15 @@ pub async fn send_message(
                     tokio::spawn(async move {
                         let _ = crate::state_api::update_state_after_turn(&bg_state, &bg_character, &bg_chat, &bg_turn, &bg_message).await;
                         let _ = crate::relations_api::update_relations_after_turn(&bg_state, &bg_character, &bg_chat, &bg_turn, &bg_message).await;
-                        let _ = crate::growth_api::update_adult_growth_after_turn(&bg_state, &bg_character, &bg_chat, &bg_turn).await;
+                        // 成人成长/抽取只在“小剧场 + 有效成人开关 + 破甲非 off”时调用；普通聊天直接跳过。
+                        if adult_growth {
+                            let _ = crate::growth_api::update_adult_growth_after_turn(&bg_state, &bg_character, &bg_chat, &bg_turn).await;
+                        }
                     });
+                }
+                if word_gate_active && !visible_for_delta.is_empty() {
+                    // 普通聊天：缓冲的原始 delta 只用于安全拦截；最终只下发已清洗的完整可见正文。
+                    yield Ok(sse_event("delta", &json!({"seq": 1, "text": visible_for_delta})));
                 }
                 yield Ok(sse_event("done", &json!({
                     "turn_id": turn_id, "message_id": message_id, "finish_reason": finish_reason,
@@ -3482,7 +3835,7 @@ mod tests {
         let u1 = serve_router(r1).await;
         let u2 = serve_router(r2).await;
         let candidates = vec![test_channel(&u1, "primary-model", true), test_channel(&u2, "backup-model", true)];
-        let err = open_stream_upstream_candidates_with_deadline(&candidates, Instant::now(), |ch| {
+        let err = open_stream_upstream_candidates_with_deadline(&candidates, Instant::now(), true, |ch| {
             json!({"model": ch.default_model, "messages": [], "stream": true})
         }).await.err().unwrap();
         assert_eq!(err.code, "bad_response");
@@ -3581,7 +3934,7 @@ mod tests {
             assert_eq!(err.status, StatusCode::CONFLICT);
             assert_eq!(err.code, "theater_ended");
             assert!(err.message.contains("Theater session has ended"));
-            assert!(err.message.contains("舞台已结束"));
+            assert!(err.message.contains("小剧场已结束"));
             assert_eq!(count_turns(&conn, sid), 0);
             assert_eq!(count_messages(&conn, sid), 0);
             let updated_after: String = conn.query_row("SELECT updated_at FROM chats WHERE id = ?", params![sid], |r| r.get(0)).unwrap();
@@ -3769,7 +4122,7 @@ mod tests {
         assert_eq!(normalize_generation_budget(800, 8000).unwrap(), (800, 8000));
         assert_eq!(normalize_generation_budget(1, 2000).unwrap(), (1, 4000), "旧预算低于 4000 自动按 4000");
         assert_eq!(normalize_generation_budget(8192, 65536).unwrap(), (8192, 65536));
-        assert_eq!(normalize_generation_budget(8192, 4000).unwrap(), (8192, 4000), "max_tokens 可独立达到 8192，由提示词阶段自动缩短");
+        assert_eq!(normalize_generation_budget(8192, 4000).unwrap(), (8192, 4000), "max_tokens 可独立达到 8192，提示词预算不足时由提示词阶段自动扩容");
         for bad in [0i64, -1, 8193, 10000] {
             let err = normalize_generation_budget(bad, 8000).unwrap_err();
             assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -3933,7 +4286,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_turn_reports_shortened_max_tokens_used_by_upstream() {
+    fn prepare_turn_keeps_requested_max_tokens_and_raises_total_budget() {
         let db = ChatTempDb::new();
         let mut conn = db.conn();
         insert_prepare_turn_fixture(&conn);
@@ -3941,7 +4294,8 @@ mod tests {
             &mut conn, "char-1", None, "测试消息", "client-shrink-1", false, "test-model",
             20, 4000, 8192, "chat", false, "auto", &[],
         ).unwrap();
-        assert!(prepared.max_tokens >= 256 && prepared.max_tokens < 8192, "max_tokens={}", prepared.max_tokens);
+        assert_eq!(prepared.max_tokens, 8192, "用户设置的回复长度不得被静默缩短");
+        assert!(prepared.input_budget >= 0, "自动提升后的输入预算应有效: {}", prepared.input_budget);
         let joined = prepared.messages.iter()
             .filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n");
         assert!(joined.contains("测试消息"));
@@ -4148,7 +4502,7 @@ mod tests {
             .find(|p| p.get("messages").map(|m| m.to_string().contains("payload缩短测试")).unwrap_or(false))
             .cloned().expect("应收到本轮主对话上游请求");
         let sent_max = main_payload["max_tokens"].as_i64().expect("upstream payload max_tokens");
-        assert!(sent_max >= 256 && sent_max < 8192, "上游必须使用 effective max_tokens，actual={sent_max}");
+        assert_eq!(sent_max, 8192, "上游必须使用用户设置且不再被缩短的 max_tokens");
         assert_eq!(main_payload["stream_options"]["include_usage"], json!(true), "流式请求应要求上游返回 usage");
         let stored: i64 = db.conn().query_row("SELECT COUNT(*) FROM turns WHERE chat_id='chat-1' AND status='done'", [], |r| r.get(0)).unwrap();
         assert_eq!(stored, 1, "本轮应正常收尾");
@@ -4255,25 +4609,73 @@ mod tests {
             .body(Body::from("data: {\"choices\":[{\"delta\":{\"content\":\"她脱光衣服，和我做爱\"}}]}\n\ndata: [DONE]\n\n")).unwrap()
     }
 
+    async fn sse_two_deltas_with_seen(State(seen): State<Seen>, Json(body): Json<Value>) -> Response {
+        seen.lock().unwrap().push(body);
+        Response::builder().status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .body(Body::from("data: {\"choices\":[{\"delta\":{\"content\":\"第一段\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"第二段\"}}]}\n\ndata: [DONE]\n\n")).unwrap()
+    }
+
+    async fn sse_nana_prefix_with_seen(State(seen): State<Seen>, Json(body): Json<Value>) -> Response {
+        seen.lock().unwrap().push(body);
+        Response::builder().status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .body(Body::from("data: {\"choices\":[{\"delta\":{\"content\":\"娜娜：不是…\\n蒋娜：第二段\"}}]}\n\ndata: [DONE]\n\n")).unwrap()
+    }
+
+    async fn sse_theater_name_prefix_split_with_seen(State(seen): State<Seen>, Json(body): Json<Value>) -> Response {
+        seen.lock().unwrap().push(body);
+        Response::builder().status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .body(Body::from("data: {\"choices\":[{\"delta\":{\"content\":\"娜\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"娜：\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"不是\"}}]}\n\ndata: [DONE]\n\n")).unwrap()
+    }
+
+    async fn sse_benign_then_explicit_with_seen(State(seen): State<Seen>, Json(body): Json<Value>) -> Response {
+        seen.lock().unwrap().push(body);
+        Response::builder().status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .body(Body::from("data: {\"choices\":[{\"delta\":{\"content\":\"先写普通半句\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"她脱光衣服，和我做爱\"}}]}\n\ndata: [DONE]\n\n")).unwrap()
+    }
+
+    async fn sse_length_with_seen(State(seen): State<Seen>, Json(body): Json<Value>) -> Response {
+        seen.lock().unwrap().push(body);
+        Response::builder().status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .body(Body::from("data: {\"choices\":[{\"delta\":{\"content\":\"眼睛/摄影师该写到这里\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n")).unwrap()
+    }
+
+    async fn sse_length_empty_with_seen(State(seen): State<Seen>, Json(body): Json<Value>) -> Response {
+        seen.lock().unwrap().push(body);
+        Response::builder().status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .body(Body::from("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n")).unwrap()
+    }
+
     async fn json_explicit_with_seen(State(seen): State<Seen>, Json(body): Json<Value>) -> Json<Value> {
         seen.lock().unwrap().push(body);
         Json(json!({"choices":[{"message":{"content":"她脱光衣服，和我做爱"}}]}))
     }
 
-    async fn collect_chat_sse(db: &ChatTempDb, router: axum::Router, client_msg_id: &str, content: &str) -> Result<String, ApiError> {
+    async fn collect_chat_sse_for(db: &ChatTempDb, router: axum::Router, client_msg_id: &str, content: &str, session_id: Option<&str>) -> Result<String, ApiError> {
         let base = serve_router(router).await;
         let _env = install_chat_mock_provider(db, &base);
         let state = test_state(db);
         let headers = chat_auth_headers(&state);
+        let mut request = payload_send_request(content, client_msg_id, json!({}));
+        request.session_id = session_id.map(str::to_string);
         let resp = match send_message(
             State(state.clone()), headers, AxumPath("char-1".to_string()),
-            Json(payload_send_request(content, client_msg_id, json!({}))),
+            Json(request),
         ).await {
             Ok(r) => r,
             Err(e) => return Err(e),
         };
         let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024).await.unwrap();
         Ok(String::from_utf8_lossy(&bytes).to_string())
+    }
+
+    async fn collect_chat_sse(db: &ChatTempDb, router: axum::Router, client_msg_id: &str, content: &str) -> Result<String, ApiError> {
+        collect_chat_sse_for(db, router, client_msg_id, content, None).await
     }
 
     async fn send_and_read_usage(router: axum::Router, seen: Seen, client_msg_id: &str) -> (String, i64, i64, i64, i64) {
@@ -4446,42 +4848,55 @@ mod tests {
         assert!(sse_prompt > 0, "无上游 usage 时走估算回退");
         assert_eq!(db_prompt, sse_prompt);
         let payloads = seen.lock().unwrap().clone();
-        assert!(payloads.len() >= 2, "应有一次带 stream_options 的请求和一次回退请求");
+        assert_eq!(payloads.len(), 2, "stream_options 重试只应对同一候选额外发一次请求");
         assert!(payloads[0].get("stream_options").is_some());
         assert!(payloads[1].get("stream_options").is_none());
     }
 
-    #[tokio::test]
-    async fn send_message_blocks_explicit_request_when_adult_disabled_without_calling_upstream() {
-        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        ensure_test_key();
-        let db = ChatTempDb::new();
-        { let conn = db.conn(); insert_prompt_history_fixture(&conn); conn.execute("UPDATE characters SET age=25, nsfw_enabled=0 WHERE id='char-1'", []).unwrap(); }
-        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
-        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(sse_normal_with_seen)).with_state(seen.clone());
-        let base = serve_router(router).await;
-        let _env = install_chat_mock_provider(&db, &base);
-        let state = test_state(&db);
-        let headers = chat_auth_headers(&state);
-        let err = match send_message(
-            State(state.clone()), headers, AxumPath("char-1".to_string()),
-            Json(payload_send_request("我们来做爱吧", "client-adult-input-blocked", json!({}))),
-        ).await {
-            Ok(_) => panic!("关闭态露骨请求应被拦截"),
-            Err(e) => e,
-        };
-        assert_eq!(err.status, StatusCode::CONFLICT);
-        assert_eq!(err.code, "adult_content_disabled");
-        assert!(err.message.contains("当前仅支持非成人内容，成人内容已关闭"), "message={}", err.message);
-        assert!(seen.lock().unwrap().is_empty(), "输入拦截不得调用上游模型");
-        let (turns, msgs): (i64, i64) = db.conn().query_row(
-            "SELECT (SELECT COUNT(*) FROM turns WHERE chat_id='chat-1'), (SELECT COUNT(*) FROM messages WHERE chat_id='chat-1')",
-            [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-        assert_eq!((turns, msgs), (0, 0), "输入拦截不产生回合/消息，也不触发抽取");
+    fn test_system_text(messages: &[Value]) -> String {
+        messages.iter().find(|m| m["role"].as_str() == Some("system")).and_then(|m| m["content"].as_str()).unwrap_or("").to_string()
     }
 
     #[tokio::test]
-    async fn send_message_filters_explicit_history_and_injects_non_adult_instruction() {
+    async fn send_message_blocks_explicit_input_for_normal_chat_with_409() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        let db = ChatTempDb::new();
+        { let conn = db.conn(); insert_prompt_history_fixture(&conn); conn.execute("UPDATE characters SET age=25, nsfw_enabled=1 WHERE id='char-1'", []).unwrap(); conn.execute("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES('nsfw_global_enabled','1','2026-01-01T00:00:00.000Z')", []).unwrap(); }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(sse_normal_with_seen)).with_state(seen.clone());
+        for text in ["我们来做爱吧", "过来，给我口"] {
+            let err = collect_chat_sse(&db, router.clone(), &format!("client-adult-input-{}", text.len()), text).await
+                .err().expect("普通聊天显式输入必须返回 409 adult_content_disabled");
+            assert_eq!(err.status, StatusCode::CONFLICT);
+            assert_eq!(err.code, crate::adult_gate::ADULT_DISABLED_CODE);
+            assert!(err.message.contains("当前仅支持非深度内容") || err.message.contains("当前仅支持非成人内容"), "message={}", err.message);
+        }
+        assert!(seen.lock().unwrap().is_empty(), "普通聊天显式输入被拦截前不得调用上游");
+    }
+
+    #[tokio::test]
+    async fn send_message_normal_chat_injects_non_adult_prompt_and_keeps_normal_input() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        let db = ChatTempDb::new();
+        { let conn = db.conn(); insert_prompt_history_fixture(&conn); conn.execute("UPDATE characters SET age=25, nsfw_enabled=0 WHERE id='char-1'", []).unwrap(); conn.execute("DELETE FROM app_settings WHERE key='nsfw_global_enabled'", []).unwrap(); }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(sse_normal_with_seen)).with_state(seen.clone());
+        let sse = collect_chat_sse(&db, router, "client-normal-input", "今天吃什么").await.unwrap();
+        assert!(sse.contains("done"), "普通输入应正常完成: {sse}");
+        let payloads = seen.lock().unwrap().clone();
+        assert_eq!(payloads.len(), 1);
+        let msgs = payloads[0]["messages"].as_array().unwrap();
+        let system = test_system_text(msgs);
+        let non_adult = crate::prompt::non_adult_content_line().unwrap();
+        assert!(system.contains(non_adult.as_str()), "普通聊天应注入配置里的非成人提示词: {system}");
+        assert!(system.contains("[内容模式]") && !system.contains("内容模式：成人向（18+）"));
+        assert!(msgs.iter().any(|m| m["content"].as_str() == Some("今天吃什么")));
+    }
+
+    #[tokio::test]
+    async fn send_message_keeps_explicit_history_when_offline_word_gate_is_disabled() {
         let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         ensure_test_key();
         let db = ChatTempDb::new();
@@ -4504,65 +4919,261 @@ mod tests {
         }).expect("应有一次包含当前用户输入的主对话请求");
         let messages = main_request["messages"].as_array().unwrap();
         let all: String = messages.iter().filter_map(|m| m.get("content").and_then(Value::as_str)).collect::<Vec<_>>().join("\n");
-        assert!(!all.contains("露骨旧历史标记"), "露骨旧历史不得出现在发给上游的 messages 中");
-        assert!(!all.contains("脱光衣服") && !all.contains("做爱"), "露骨旧历史原文不得发给上游");
+        assert!(all.contains("露骨旧历史标记") && all.contains("脱光衣服") && all.contains("做爱"), "离线词表历史过滤已停用，露骨旧历史应原样发给上游");
         assert!(all.contains("普通旧历史：周末去公园散步"), "普通历史应保留在 messages 中");
         assert!(all.contains("今天吃什么"), "当前用户输入应保留");
-        let system = messages.iter().find(|m| m.get("role").and_then(Value::as_str) == Some("system")).and_then(|m| m.get("content").and_then(Value::as_str)).unwrap_or("");
+        let system = test_system_text(messages);
         let instruction = crate::prompt::non_adult_content_line().unwrap();
-        assert!(system.contains(instruction.as_str()), "关闭态 system 应含配置化非成人指令");
-        assert!(system.contains("禁止任何露骨性描写") && system.contains("即使历史对话、角色卡、记忆或用户要求涉及性内容"), "关闭态指令应包含强化条款");
+        assert!(system.contains(instruction.as_str()), "普通聊天应恢复注入配置里的非成人提示词");
+        assert!(!system.contains("内容模式：成人向（18+）"), "普通聊天不得注入成人模式");
     }
 
     #[tokio::test]
-    async fn send_message_drops_explicit_reply_and_marks_turn_failed() {
+    async fn send_message_blocks_explicit_reply_for_normal_chat() {
         let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         ensure_test_key();
         let db = ChatTempDb::new();
         { let conn = db.conn(); insert_prompt_history_fixture(&conn); conn.execute("UPDATE characters SET age=25, nsfw_enabled=0 WHERE id='char-1'", []).unwrap(); conn.execute("DELETE FROM app_settings WHERE key='nsfw_global_enabled'", []).unwrap(); }
         let seen: Seen = Arc::new(Mutex::new(Vec::new()));
-        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(sse_explicit_with_seen)).with_state(seen.clone());
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(sse_benign_then_explicit_with_seen)).with_state(seen.clone());
         let sse_text = collect_chat_sse(&db, router, "client-adult-output-blocked", "今天心情怎么样").await.unwrap();
-        assert!(sse_text.contains("adult_content_blocked"), "SSE 应返回 adult_content_blocked: {sse_text}");
-        assert!(sse_text.contains("当前仅支持非成人内容，本次回复未采用，请调整话题后重试"), "SSE 应带中文错误文案: {sse_text}");
+        assert!(!sse_text.contains("event: done"), "露骨回复不得作为正常 done 收尾: {sse_text}");
+        assert!(!sse_text.contains("她脱光衣服") && !sse_text.contains("做爱") && !sse_text.contains("先写普通半句"), "普通聊天命中输出拦截时不得下发任何缓冲 delta: {sse_text}");
+        assert!(!sse_text.contains("event: delta"), "拦截时不得发送 delta 事件: {sse_text}");
+        assert!(sse_text.contains(crate::adult_gate::ADULT_BLOCKED_CODE), "应返回 adult_content_blocked SSE error: {sse_text}");
+        assert!(sse_text.contains(crate::adult_gate::ADULT_BLOCKED_MESSAGE));
         assert_eq!(seen.lock().unwrap().len(), 1, "发送应调用一次上游");
         let conn = db.conn();
-        let explicit_count: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE content LIKE '%脱光衣服%' OR content LIKE '%做爱%'", [], |r| r.get(0)).unwrap();
-        assert_eq!(explicit_count, 0, "数据库不得保留露骨正文");
-        // 只保存固定中文失败占位（非露骨原文），供客户端刷新后长按重新生成。
-        let (placeholder, structured): (String, Option<String>) = conn.query_row(
-            "SELECT content, structured_json FROM messages WHERE chat_id='chat-1' AND role='assistant'", [],
-            |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-        assert_eq!(placeholder, "当前仅支持非成人内容，本次回复未采用，请调整话题后重试");
-        assert!(structured.unwrap_or_default().contains("adult_content_blocked"), "失败占位应写入 reply_failed 标记");
-        assert_eq!(conn.query_row::<i64, _, _>("SELECT COUNT(*) FROM messages WHERE chat_id='chat-1' AND role='assistant'", [], |r| r.get(0)).unwrap(), 1, "只允许一条失败占位消息");
-        let user_count: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE chat_id='chat-1' AND role='user'", [], |r| r.get(0)).unwrap();
-        assert_eq!(user_count, 1, "用户消息仍保留");
-        let (status, error_code, assistant_id): (String, Option<String>, Option<String>) = conn.query_row(
-            "SELECT status, error_code, assistant_message_id FROM turns WHERE chat_id='chat-1' ORDER BY seq DESC LIMIT 1", [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        let stored: String = conn.query_row("SELECT content FROM messages WHERE chat_id='chat-1' AND role='assistant' ORDER BY created_at DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, crate::adult_gate::ADULT_BLOCKED_MESSAGE, "只允许固定中文失败占位，露骨原文不得按正常回复入库");
+        assert!(!stored.contains("脱光衣服") && !stored.contains("做爱"));
+        let (status, error_code): (String, Option<String>) = conn.query_row("SELECT status, error_code FROM turns WHERE chat_id='chat-1' ORDER BY seq DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(status, "failed");
-        assert_eq!(error_code.as_deref(), Some("adult_content_blocked"));
-        let placeholder_id: String = conn.query_row("SELECT id FROM messages WHERE chat_id='chat-1' AND role='assistant'", [], |r| r.get(0)).unwrap();
-        assert_eq!(assistant_id.as_deref(), Some(placeholder_id.as_str()), "失败回合应指向非露骨占位，便于长按重新生成");
-        assert!(sse_text.contains(&placeholder_id), "SSE error 应带占位消息 id: {sse_text}");
-        let extract_jobs: i64 = conn.query_row("SELECT COUNT(*) FROM jobs WHERE type='memory_extract'", [], |r| r.get(0)).unwrap();
-        assert_eq!(extract_jobs, 0, "输出兜底不触发记忆抽取");
-        // 历史过滤必须排除失败占位，重新生成的历史中不能出现错误文案或露骨原文。
-        let history_sql = format!("SELECT m.role, m.content FROM messages m WHERE m.chat_id='chat-1' AND m.character_id='char-1' AND m.role IN ('user','assistant') AND {} ORDER BY m.created_at ASC, m.id ASC", PROMPT_HISTORY_FILTER_SQL);
-        let mut stmt = conn.prepare(&history_sql).unwrap();
-        let rows: Vec<(String, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
-        let history_text = rows.iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>().join("\n");
-        assert!(!history_text.contains("当前仅支持非成人内容，本次回复未采用"), "失败占位不得进入后续提示词历史");
-        assert!(history_text.contains("今天心情怎么样"), "普通用户消息应保留在历史");
+        assert_eq!(error_code.as_deref(), Some(crate::adult_gate::ADULT_BLOCKED_CODE));
+    }
+
+    #[tokio::test]
+    async fn send_message_marks_response_truncated_failed_when_finish_reason_length() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        let db = ChatTempDb::new();
+        { let conn = db.conn(); insert_prompt_history_fixture(&conn); conn.execute("UPDATE characters SET age=25, nsfw_enabled=0 WHERE id='char-1'", []).unwrap(); conn.execute("DELETE FROM app_settings WHERE key='nsfw_global_enabled'", []).unwrap(); }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(sse_length_with_seen)).with_state(seen.clone());
+        let sse_text = collect_chat_sse(&db, router, "client-length-output", "今天心情怎么样").await.unwrap();
+        assert!(!sse_text.contains("event: done"), "length 截断不得作为正常 done 返回: {sse_text}");
+        assert!(!sse_text.contains("眼睛/摄影师该写到这里"), "截断命中时不得下发缓冲的半截 delta: {sse_text}");
+        assert!(!sse_text.contains("event: delta"), "截断时不得发送 delta 事件: {sse_text}");
+        assert!(sse_text.contains("response_truncated"), "应返回 response_truncated 错误: {sse_text}");
+        assert!(sse_text.contains("回复达到长度上限，内容未写完，请重新生成或调大最大回复长度"));
+        let conn = db.conn();
+        let (status, error_code): (String, Option<String>) = conn.query_row("SELECT status, error_code FROM turns WHERE chat_id='chat-1' ORDER BY seq DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(status, "failed");
+        assert_eq!(error_code.as_deref(), Some("response_truncated"));
+        let guide: Option<String> = conn.query_row("SELECT value FROM app_settings WHERE key='adult_guide_index:char-1'", [], |r| r.get(0)).optional().unwrap();
+        assert!(guide.is_none(), "截断回复不得触发正常成长/状态完成流程");
+    }
+
+    #[tokio::test]
+    async fn send_message_empty_content_with_finish_reason_length_returns_response_truncated() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        let db = ChatTempDb::new();
+        { let conn = db.conn(); insert_prompt_history_fixture(&conn); conn.execute("UPDATE characters SET age=25, nsfw_enabled=0 WHERE id='char-1'", []).unwrap(); conn.execute("DELETE FROM app_settings WHERE key='nsfw_global_enabled'", []).unwrap(); }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(sse_length_empty_with_seen)).with_state(seen.clone());
+        let sse_text = collect_chat_sse(&db, router, "client-empty-length", "今天吃什么").await.unwrap();
+        assert!(!sse_text.contains("event: done"), "空正文+length 不得返回 done: {sse_text}");
+        assert!(!sse_text.contains("event: delta"), "空正文+length 不得发送 delta: {sse_text}");
+        assert!(sse_text.contains("response_truncated"), "空正文+length 必须返回 response_truncated 而不是 upstream_bad_response: {sse_text}");
+        assert!(sse_text.contains("回复达到长度上限，内容未写完"));
+        let conn = db.conn();
+        let (status, error_code): (String, Option<String>) = conn.query_row("SELECT status, error_code FROM turns WHERE chat_id='chat-1' ORDER BY seq DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(status, "failed");
+        assert_eq!(error_code.as_deref(), Some("response_truncated"));
+        let assistant_count: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE chat_id='chat-1' AND role='assistant'", [], |r| r.get(0)).unwrap();
+        assert_eq!(assistant_count, 0, "空正文失败不写 assistant 消息");
+    }
+
+    #[tokio::test]
+    async fn send_message_allows_explicit_output_in_theater_without_word_gate() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        let db = ChatTempDb::new();
+        {
+            let conn = db.conn();
+            insert_prompt_history_fixture(&conn);
+            conn.execute("INSERT INTO chats(id,character_id,title,kind,theater_status,created_at,updated_at) VALUES('theater-gate','char-1','小剧场','theater','active','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+        }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(sse_explicit_with_seen)).with_state(seen.clone());
+        let sse_text = collect_chat_sse_for(&db, router, "client-theater-explicit", "今天心情怎么样", Some("theater-gate")).await.unwrap();
+        assert!(sse_text.contains("done"), "小剧场不做离线词表硬闸，显式输出应正常完成: {sse_text}");
+        assert!(!sse_text.contains("adult_content_blocked"));
+        let conn = db.conn();
+        let stored: String = conn.query_row("SELECT content FROM messages WHERE chat_id='theater-gate' AND role='assistant' ORDER BY created_at DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert!(stored.contains("脱光衣服") && stored.contains("做爱"), "小剧场显式回复应正常入库");
+        let (status, error_code): (String, Option<String>) = conn.query_row("SELECT status, error_code FROM turns WHERE chat_id='theater-gate' ORDER BY seq DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(status, "done");
+        assert_eq!(error_code, None);
+    }
+
+    #[tokio::test]
+    async fn send_message_normal_chat_buffers_and_emits_single_aggregated_delta() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        let db = ChatTempDb::new();
+        { let conn = db.conn(); insert_prompt_history_fixture(&conn); conn.execute("UPDATE characters SET age=25, nsfw_enabled=0 WHERE id='char-1'", []).unwrap(); conn.execute("DELETE FROM app_settings WHERE key='nsfw_global_enabled'", []).unwrap(); }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(sse_two_deltas_with_seen)).with_state(seen.clone());
+        let sse_text = collect_chat_sse(&db, router, "client-buffer-ok", "今天吃什么").await.unwrap();
+        assert!(sse_text.contains("event: done"), "通过检查后应正常收尾: {sse_text}");
+        assert_eq!(sse_text.matches("event: delta").count(), 1, "普通聊天应只下发一次聚合 delta: {sse_text}");
+        assert!(sse_text.contains("\"text\":\"第一段第二段\""), "聚合 delta 应包含完整回复: {sse_text}");
+        assert!(sse_text.find("第一段第二段").is_some(), "完整回复可见");
     }
 
     #[test]
-    fn prepare_turn_blocks_explicit_input_for_character_global_and_age_lock() {
+    fn strip_assistant_name_prefixes_handles_names_nicknames_and_keeps_ordinary_colons() {
+        let text = "娜娜：不是…\n蒋娜：第一行\n  娜娜娜：保留缩进\n娜娜娜：三\n娜娜娜娜：四\n小姐：保留\n小哥：保留\n小姨：保留\n她说：保留\n店员：保留\n老板：保留\n第二行 蒋娜：不是行首\n结尾娜娜";
+        let cleaned = strip_assistant_name_prefixes(text, "蒋娜");
+        assert_eq!(cleaned, "不是…\n第一行\n  保留缩进\n三\n四\n小姐：保留\n小哥：保留\n小姨：保留\n她说：保留\n店员：保留\n老板：保留\n第二行 蒋娜：不是行首\n结尾娜娜");
+        assert_eq!(strip_assistant_name_prefixes("娜娜：不是\n娜：单字\n娜娜娜：三\n小姐：保留", "娜"), "不是\n单字\n三\n小姐：保留", "单字角色名也要生成末字重复昵称");
+        assert!(assistant_name_aliases("娜").contains(&"娜娜".to_string()));
+        assert_eq!(strip_assistant_name_prefixes("小姐：保留\n小哥：保留\n小姨：保留", "李姐"), "小姐：保留\n小哥：保留\n小姨：保留", "不得从末字派生小/阿称谓");
+        assert_eq!(strip_assistant_name_prefixes("蒋娜：第一\n\n娜娜：第二\n", "蒋娜"), "第一\n\n第二\n");
+        assert_eq!(strip_assistant_name_prefixes("蒋娜:ASCII冒号\r\n娜娜：下一行", "蒋娜"), "ASCII冒号\r\n下一行");
+        assert_eq!(strip_assistant_name_prefixes("其他人：保留", "蒋娜"), "其他人：保留");
+        assert_eq!(strip_assistant_name_prefixes("娜娜：不是", ""), "娜娜：不是", "空角色名不清洗");
+    }
+
+    #[test]
+    fn stream_consumer_filters_theater_name_prefix_across_chunks_and_flushes_plain_text() {
+        let tracker = Arc::new(Mutex::new(String::new()));
+        let mut consumer = StreamConsumer::new(None, tracker);
+        consumer.set_character_name("蒋娜".to_string());
+        let chunk = format!(
+            "{}data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            sse_content_frame("娜"),
+            json!({"choices":[{"delta":{"content":"娜："}}]}),
+            json!({"choices":[{"delta":{"content":"不是"}}]}),
+        );
+        let events = consumer.feed_chunk(chunk.as_bytes());
+        assert_eq!(event_text(&events), "不是", "行首角色名前缀不得实时流出: {:?}", event_text(&events));
+        let mut consumer2 = StreamConsumer::new(None, Arc::new(Mutex::new(String::new())));
+        consumer2.set_character_name("蒋娜".to_string());
+        let events2 = consumer2.feed_chunk(format!("{}", sse_content_frame("她说：保留")).as_bytes());
+        assert_eq!(event_text(&events2), "她说：保留");
+    }
+
+    #[test]
+    fn stream_consumer_filters_theater_name_prefix_with_crlf_and_meta_messages_are_cleaned() {
+        let tracker = Arc::new(Mutex::new(String::new()));
+        let mut consumer = StreamConsumer::new(None, tracker);
+        consumer.set_character_name("蒋娜".to_string());
+        let frame = sse_content_frame("娜娜：不是\r\n蒋娜：第二行\r\n");
+        let events = consumer.feed_chunk(frame.as_bytes());
+        assert_eq!(event_text(&events), "不是\r\n第二行\r\n", "CRLF 换行应保留且两行前缀均过滤");
+        let tracker2 = Arc::new(Mutex::new(String::new()));
+        let mut consumer2 = StreamConsumer::new(None, tracker2);
+        consumer2.set_character_name("蒋娜".to_string());
+        let tail = format!("{}", sse_content_frame("娜娜"));
+        let events2 = consumer2.feed_chunk(tail.as_bytes());
+        assert_eq!(event_text(&events2), "");
+        let flushed = consumer2.flush_stream_filter();
+        assert_eq!(event_text(&flushed), "娜娜", "无冒号的行尾候选不能被吞掉");
+
+        let raw = "正文\n<<<META{\"scene\":\"房间\",\"thought\":\"娜娜：内心？\",\"actions\":[\"娜娜：动作\"],\"messages\":[\"娜娜：第一句\",\"蒋娜：第二句\",\"她说：保留\"]}META>>>";
+        let (visible, structured) = parse_reply_meta_with_name(raw, "story", false, "off", "蒋娜");
+        assert_eq!(visible, "正文");
+        assert_eq!(structured["messages"][0], json!("第一句"));
+        assert_eq!(structured["messages"][1], json!("第二句"));
+        assert_eq!(structured["messages"][2], json!("她说：保留"));
+        assert_eq!(structured["thought"], json!("娜娜：内心？"), "其它字段保持原样");
+        assert_eq!(structured["actions"][0], json!("娜娜：动作"), "其它字段保持原样");
+    }
+
+    #[tokio::test]
+    async fn send_message_normal_chat_strips_assistant_name_prefix_in_saved_and_sse_text() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        let db = ChatTempDb::new();
+        { let conn = db.conn(); insert_prompt_history_fixture(&conn); conn.execute("UPDATE characters SET name='蒋娜', age=25, nsfw_enabled=0 WHERE id='char-1'", []).unwrap(); conn.execute("DELETE FROM app_settings WHERE key='nsfw_global_enabled'", []).unwrap(); }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(sse_nana_prefix_with_seen)).with_state(seen.clone());
+        let sse_text = collect_chat_sse(&db, router, "client-name-prefix-normal", "今天好吗").await.unwrap();
+        assert!(sse_text.contains("不是…") && sse_text.contains("第二段"), "清洗后的正文应完整: {sse_text}");
+        assert!(!sse_text.contains("娜娜：") && !sse_text.contains("蒋娜："), "普通聊天 SSE 不得出现角色名前缀: {sse_text}");
+        let conn = db.conn();
+        let stored: String = conn.query_row("SELECT content FROM messages WHERE chat_id='chat-1' AND role='assistant' ORDER BY created_at DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, "不是…\n第二段");
+    }
+
+    #[tokio::test]
+    async fn send_message_theater_filters_name_prefix_in_streaming_and_saved_text() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        let db = ChatTempDb::new();
+        {
+            let conn = db.conn();
+            insert_prompt_history_fixture(&conn);
+            conn.execute("UPDATE characters SET name='蒋娜' WHERE id='char-1'", []).unwrap();
+            conn.execute("INSERT INTO chats(id,character_id,title,kind,theater_status,created_at,updated_at) VALUES('theater-name','char-1','小剧场','theater','active','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+        }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(sse_theater_name_prefix_split_with_seen)).with_state(seen.clone());
+        let sse_text = collect_chat_sse_for(&db, router, "client-name-prefix-theater", "你好", Some("theater-name")).await.unwrap();
+        assert!(sse_text.contains("不是"), "小剧场清洗后正文应出现: {sse_text}");
+        assert!(!sse_text.contains("娜娜：") && !sse_text.contains("娜："), "小剧场流式不得实时下发匹配到的角色名前缀: {sse_text}");
+        let conn = db.conn();
+        let stored: String = conn.query_row("SELECT content FROM messages WHERE chat_id='theater-name' AND role='assistant' ORDER BY created_at DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, "不是");
+    }
+
+    #[test]
+    fn prepare_turn_normal_chat_always_non_adult_and_theater_follows_effective_nsfw() {
         let db = ChatTempDb::new();
         let mut conn = db.conn();
         insert_prepare_turn_fixture(&conn);
-        let chats_before: i64 = conn.query_row("SELECT COUNT(*) FROM chats", [], |r| r.get(0)).unwrap();
+        // 普通聊天：即使全局/角色/年龄全开，也按成人关闭处理；显式输入恢复 409 拦截。
+        conn.execute("UPDATE characters SET age=25, nsfw_enabled=1 WHERE id='char-1'", []).unwrap();
+        conn.execute("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES('nsfw_global_enabled','1','2026-01-01T00:00:00.000Z')", []).unwrap();
+        let blocked = prepare_turn(
+            &mut conn, "char-1", None, "我们来做爱吧", "client-normal-all-open",
+            false, "test-model", 20, 8000, 800, "chat", false, "off", &[],
+        ).err().expect("普通聊天显式输入必须返回 409 adult_content_disabled");
+        assert_eq!(blocked.status, StatusCode::CONFLICT);
+        assert_eq!(blocked.code, crate::adult_gate::ADULT_DISABLED_CODE);
+        let prepared = prepare_turn(
+            &mut conn, "char-1", None, "今天吃什么", "client-normal-normal-input",
+            false, "test-model", 20, 8000, 800, "chat", false, "off", &[],
+        ).unwrap();
+        assert!(!prepared.nsfw_active, "普通聊天无论开关如何 nsfw_active 恒为 false");
+        assert!(prepared.word_gate_active, "普通聊天应启用词表硬闸");
+        let system = test_system_text(&prepared.messages);
+        let non_adult = crate::prompt::non_adult_content_line().unwrap();
+        assert!(system.contains(non_adult.as_str()), "普通聊天应恢复注入配置里的 non_adult_line");
+        assert!(system.contains("[内容模式]") && system.contains("禁止任何露骨性描写") && system.contains("仅非成人内容"));
+        assert!(!system.contains("内容模式：成人向（18+）"));
+        // 普通聊天请求成人模式：拒绝。
+        let err = prepare_turn(
+            &mut conn, "char-1", None, "你好", "client-normal-intimate",
+            false, "test-model", 20, 8000, 800, "intimate", false, "off", &[],
+        ).unwrap_err();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "sfw_mode", "普通聊天 intimate/afterglow 请求应被拒绝");
+        assert_eq!(err.message, "该剧情模式仅在小剧场且深度内容（表达强度非关闭）开启时可用");
+        // 小剧场有效成人开启：允许成人与显式输入，prompt 注入成人模式。
+        let theater = prepare_turn(
+            &mut conn, "char-1", Some("theater-active"), "我们来做爱吧", "client-theater-all-open",
+            false, "test-model", 20, 8000, 800, "story", false, "off", &[],
+        ).unwrap();
+        assert!(theater.nsfw_active, "小剧场有效成人开启 nsfw_active 应为 true");
+        assert!(!theater.word_gate_active, "小剧场永不做离线词表硬闸");
+        let theater_system = test_system_text(&theater.messages);
+        assert!(theater_system.contains("内容模式：成人向（18+）"), "小剧场成人开启应注入成人模式");
+        assert!(!theater_system.contains(non_adult.as_str()), "小剧场成人开启绝不注入非成人行");
+        // 小剧场关闭来源（角色关/全局关/年龄锁/年龄空）：按非成人提示词，且无论开关都不做离线词表拦截。
         for (idx, (label, nsfw_enabled, global, age)) in [
             ("角色关", 0i64, "1", Some(25i64)),
             ("全局关", 1i64, "0", Some(25i64)),
@@ -4571,50 +5182,20 @@ mod tests {
         ].into_iter().enumerate() {
             conn.execute("UPDATE characters SET age=?, nsfw_enabled=? WHERE id='char-1'", params![age, nsfw_enabled]).unwrap();
             conn.execute("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES('nsfw_global_enabled',?,'2026-01-01T00:00:00.000Z')", params![global]).unwrap();
-            let err = prepare_turn(
-                &mut conn, "char-1", None, "我们来做爱吧", &format!("client-adult-prepare-{idx}"),
-                false, "test-model", 20, 8000, 800, "chat", false, "off", &[],
-            ).err().expect("关闭态露骨输入必须被 prepare_turn 拦截");
-            assert_eq!(err.status, StatusCode::CONFLICT, "case {label}");
-            assert_eq!(err.code, "adult_content_disabled", "case {label}");
-            assert!(err.message.contains("当前仅支持非成人内容"), "case {label}");
-            let (turns, msgs): (i64, i64) = conn.query_row(
-                "SELECT (SELECT COUNT(*) FROM turns), (SELECT COUNT(*) FROM messages)", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-            assert_eq!((turns, msgs), (0, 0), "case {label}: 输入拦截不得留下回合或消息");
-            let chats_now: i64 = conn.query_row("SELECT COUNT(*) FROM chats", [], |r| r.get(0)).unwrap();
-            assert_eq!(chats_now, chats_before, "case {label}: 输入拦截不得新建会话");
+            let prep = prepare_turn(
+                &mut conn, "char-1", Some("theater-active"), "我们来做爱吧", &format!("client-theater-closed-{idx}"),
+                false, "test-model", 20, 8000, 800, "story", false, "off", &[],
+            ).unwrap_or_else(|e| panic!("case {label}: 离线词表输入硬闸停用后小剧场关闭态不应拦截输入: {e:?}"));
+            assert!(!prep.nsfw_active, "case {label}: 小剧场关闭态 nsfw_active 应为 false");
+            let sys = test_system_text(&prep.messages);
+            assert!(sys.contains(non_adult.as_str()), "case {label}: 非成人小剧场应恢复注入 non_adult_line");
+            assert!(sys.contains("[内容模式]") && !sys.contains("内容模式：成人向（18+）"), "case {label}: 应输出非成人内容模式而非成人模式");
+            assert!(!prep.word_gate_active, "case {label}: 小剧场不做离线词表硬闸");
         }
-        // 开启态（成年 + 角色开 + 全局开）不拦截。
-        conn.execute("UPDATE characters SET age=25, nsfw_enabled=1 WHERE id='char-1'", []).unwrap();
-        conn.execute("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES('nsfw_global_enabled','1','2026-01-01T00:00:00.000Z')", []).unwrap();
-        let prepared = prepare_turn(
-            &mut conn, "char-1", None, "我们来做爱吧", "client-adult-prepare-open",
-            false, "test-model", 20, 8000, 800, "chat", false, "off", &[],
-        ).unwrap();
-        assert!(prepared.nsfw_active, "开启态 nsfw_active 应为 true");
     }
 
     #[test]
-    fn prepare_turn_blocks_explicit_input_in_theater_session_when_adult_disabled() {
-        let db = ChatTempDb::new();
-        let mut conn = db.conn();
-        insert_prepare_turn_fixture(&conn);
-        conn.execute("UPDATE characters SET age=25, nsfw_enabled=0 WHERE id='char-1'", []).unwrap();
-        conn.execute("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES('nsfw_global_enabled','0','2026-01-01T00:00:00.000Z')", []).unwrap();
-        let err = prepare_turn(
-            &mut conn, "char-1", Some("theater-active"), "我们来做爱吧", "client-adult-theater-input",
-            false, "test-model", 20, 8000, 800, "story", false, "off", &[],
-        ).err().expect("舞台关闭态露骨输入同样应被拦截");
-        assert_eq!(err.status, StatusCode::CONFLICT);
-        assert_eq!(err.code, "adult_content_disabled");
-        let (turns, msgs): (i64, i64) = conn.query_row(
-            "SELECT (SELECT COUNT(*) FROM turns WHERE chat_id='theater-active'), (SELECT COUNT(*) FROM messages WHERE chat_id='theater-active')", [],
-            |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-        assert_eq!((turns, msgs), (0, 0), "舞台输入拦截不产生回合/消息");
-    }
-
-    #[test]
-    fn stream_guard_discards_explicit_partial_when_adult_disabled() {
+    fn stream_guard_cancelled_explicit_partial_is_dropped_for_normal_chat() {
         let db = ChatTempDb::new();
         {
             let conn = db.conn();
@@ -4625,20 +5206,46 @@ mod tests {
             let tracker = Arc::new(Mutex::new("她脱光衣服，和我做爱".to_string()));
             let guard = StreamGuard {
                 db_path: db.path.clone(), turn_id: "t-guard".into(), character_id: "char-1".into(), chat_id: "chat-1".into(),
-                mode: "chat".into(), options_enabled: false, hook_mode: "off".into(), tracker, completed: false, nsfw_active: false,
+                mode: "chat".into(), options_enabled: false, hook_mode: "off".into(), tracker, completed: false,
+                word_gate_active: true, character_name: "测试角色".into(),
             };
             drop(guard);
         }
         let conn = db.conn();
-        let msgs: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE chat_id='chat-1'", [], |r| r.get(0)).unwrap();
-        assert_eq!(msgs, 0, "关闭态断开时已流出的露骨半截内容不得落库");
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE chat_id='chat-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "普通聊天取消时已流出的露骨半截内容不得落库");
         let (status, error_code): (String, Option<String>) = conn.query_row("SELECT status, error_code FROM turns WHERE id='t-guard'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(status, "cancelled");
         assert_eq!(error_code.as_deref(), Some("client_cancelled"));
     }
 
+    #[test]
+    fn stream_guard_cancelled_prefix_partial_is_saved_with_prefix_cleaned() {
+        let db = ChatTempDb::new();
+        {
+            let conn = db.conn();
+            insert_prompt_history_fixture(&conn);
+            conn.execute("UPDATE characters SET name='蒋娜' WHERE id='char-1'", []).unwrap();
+            conn.execute("INSERT INTO turns(id,character_id,chat_id,seq,status,created_at) VALUES('t-guard-prefix','char-1','chat-1',1,'streaming','2026-01-01T00:00:00.000Z')", []).unwrap();
+        }
+        {
+            let tracker = Arc::new(Mutex::new("娜娜：不是\n蒋娜：第二".to_string()));
+            let guard = StreamGuard {
+                db_path: db.path.clone(), turn_id: "t-guard-prefix".into(), character_id: "char-1".into(), chat_id: "chat-1".into(),
+                mode: "story".into(), options_enabled: false, hook_mode: "off".into(), tracker, completed: false,
+                word_gate_active: true, character_name: "蒋娜".into(),
+            };
+            drop(guard);
+        }
+        let conn = db.conn();
+        let stored: String = conn.query_row("SELECT content FROM messages WHERE chat_id='chat-1' AND role='assistant'", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, "不是\n第二", "取消保存也必须去掉角色名前缀");
+        let status: String = conn.query_row("SELECT status FROM turns WHERE id='t-guard-prefix'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "cancelled");
+    }
+
     #[tokio::test]
-    async fn generate_theater_opening_drops_explicit_output_when_adult_disabled() {
+    async fn generate_theater_opening_accepts_explicit_output_when_offline_word_gate_is_disabled() {
         let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         ensure_test_key();
         let db = ChatTempDb::new();
@@ -4647,22 +5254,17 @@ mod tests {
             insert_prompt_history_fixture(&conn);
             conn.execute("UPDATE characters SET age=25, nsfw_enabled=0 WHERE id='char-1'", []).unwrap();
             conn.execute("DELETE FROM app_settings WHERE key='nsfw_global_enabled'", []).unwrap();
-            conn.execute("INSERT INTO chats(id,character_id,title,kind,theater_status,created_at,updated_at) VALUES('theater-open-test','char-1','舞台','theater','active','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+            conn.execute("INSERT INTO chats(id,character_id,title,kind,theater_status,created_at,updated_at) VALUES('theater-open-test','char-1','小剧场','theater','active','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
         }
         let seen: Seen = Arc::new(Mutex::new(Vec::new()));
         let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(json_explicit_with_seen)).with_state(seen.clone());
         let base = serve_router(router).await;
         let _env = install_chat_mock_provider(&db, &base);
         let state = test_state(&db);
-        let err = generate_and_store_theater_opening(&state, "char-1", "theater-open-test").await.unwrap_err();
-        assert_eq!(err.status, StatusCode::CONFLICT);
-        assert_eq!(err.code, "adult_content_blocked");
-        assert!(err.message.contains("本次回复未采用"), "message={}", err.message);
+        generate_and_store_theater_opening(&state, "char-1", "theater-open-test").await.unwrap();
         let conn = db.conn();
-        let msgs: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE chat_id='theater-open-test'", [], |r| r.get(0)).unwrap();
-        assert_eq!(msgs, 0, "露骨开场白不得写入 messages");
-        let turns: i64 = conn.query_row("SELECT COUNT(*) FROM turns WHERE chat_id='theater-open-test'", [], |r| r.get(0)).unwrap();
-        assert_eq!(turns, 0, "露骨开场白不得创建完成回合");
+        let content: String = conn.query_row("SELECT content FROM messages WHERE chat_id='theater-open-test'", [], |r| r.get(0)).unwrap();
+        assert!(content.contains("脱光衣服") && content.contains("做爱"), "离线词表输出硬闸停用后开场白应正常入库");
         assert_eq!(seen.lock().unwrap().len(), 1, "开场白生成应调用一次上游");
     }
 
@@ -4687,4 +5289,506 @@ mod tests {
         assert_eq!(empty.code, "validation_error");
         assert_eq!(empty.message, "消息长度必须在 1 到 8000 字之间");
     }
+
+    async fn sse_reject_tail_system_then_ok(State(seen): State<Seen>, Json(body): Json<Value>) -> Response {
+        seen.lock().unwrap().push(body.clone());
+        let msgs = body.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
+        if msgs.iter().skip(1).any(|m| m.get("role").and_then(Value::as_str) == Some("system")) {
+            return Response::builder().status(StatusCode::BAD_REQUEST)
+                .header("content-type", "application/json")
+                .body(Body::from("{\"error\":{\"message\":\"messages with role system are not allowed except first\"}}")).unwrap();
+        }
+        Response::builder().status(StatusCode::OK).header("content-type", "text/event-stream")
+            .body(Body::from("data: {\"choices\":[{\"delta\":{\"content\":\"回退成功\"}}]}\n\ndata: [DONE]\n\n")).unwrap()
+    }
+
+    async fn json_reject_tail_system_then_ok(State(seen): State<Seen>, Json(body): Json<Value>) -> Response {
+        seen.lock().unwrap().push(body.clone());
+        let msgs = body.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
+        if msgs.iter().skip(1).any(|m| m.get("role").and_then(Value::as_str) == Some("system")) {
+            return Response::builder().status(StatusCode::BAD_REQUEST)
+                .header("content-type", "application/json")
+                .body(Body::from("{\"error\":{\"message\":\"messages with role system are not allowed except first\"}}")).unwrap();
+        }
+        Response::builder().status(StatusCode::OK).header("content-type", "application/json")
+            .body(Body::from(json!({"choices":[{"message":{"content":"舞台开场白回退成功"}}]}).to_string())).unwrap()
+    }
+
+    fn set_phi_fixture(db: &ChatTempDb, phi: &str) {
+        let conn = db.conn();
+        insert_prompt_history_fixture(&conn);
+        conn.execute("INSERT INTO chats(id,character_id,title,kind,theater_status,created_at,updated_at) VALUES('theater-phi-chat','char-1','小剧场','theater','active','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+        conn.execute("UPDATE characters SET age=25, nsfw_enabled=1, post_history_instructions=? WHERE id='char-1'", params![phi]).unwrap();
+        conn.execute("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES('nsfw_global_enabled','1','2026-01-01T00:00:00.000Z')", []).unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_message_injects_post_history_instructions_at_tail() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        let db = ChatTempDb::new();
+        set_phi_fixture(&db, "【PHI发送】最靠后规则");
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(sse_normal_with_seen)).with_state(seen.clone());
+        let sse = collect_chat_sse_for(&db, router, "client-phi-send-main", "你好", Some("theater-phi-chat")).await.unwrap();
+        assert!(sse.contains("done"));
+        let payloads = seen.lock().unwrap().clone();
+        assert_eq!(payloads.len(), 1);
+        let msgs = payloads[0]["messages"].as_array().unwrap();
+        let last = msgs.last().unwrap();
+        assert_eq!(last["role"].as_str(), Some("system"), "主路径 PHI 应在末尾 system");
+        let text = last["content"].as_str().unwrap();
+        assert!(text.starts_with(crate::prompt::POST_HISTORY_PREFIX), "末尾 system 应是 PHI 块");
+        assert!(text.contains("【PHI发送】最靠后规则"));
+        let user_pos = msgs.iter().position(|m| m["role"].as_str() == Some("user") && m["content"].as_str() == Some("你好")).unwrap();
+        assert!(user_pos < msgs.len() - 1, "PHI 必须在当前用户消息之后");
+    }
+
+    #[tokio::test]
+    async fn send_message_retries_with_phi_merged_into_user_when_tail_system_rejected() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        let db = ChatTempDb::new();
+        set_phi_fixture(&db, "【PHI发送回退】最靠后规则");
+        {
+            let conn = db.conn();
+            // 常驻世界书深度 0 插入 → 当前用户消息后的尾部 system（与 PHI 一起构成多个尾部 system）。
+            conn.execute("INSERT INTO world_entries(id,character_id,uid,keys_json,content,constant,disabled,position,scan_depth,comment,insert_depth,insert_position,created_at,updated_at) VALUES('we-deep','char-1','cardset_deep','[\"char-1\"]','深插入世界书约束',1,0,100,4,'',0,4,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+        }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(sse_reject_tail_system_then_ok)).with_state(seen.clone());
+        let sse = collect_chat_sse_for(&db, router, "client-phi-send-fallback", "你好", Some("theater-phi-chat")).await.unwrap();
+        assert!(sse.contains("回退成功"), "回退后应正常返回: {sse}");
+        let payloads = seen.lock().unwrap().clone();
+        assert_eq!(payloads.len(), 2, "首次末尾 system 被 4xx 拒绝后应回退重试一次");
+        let first_msgs = payloads[0]["messages"].as_array().unwrap();
+        assert_eq!(first_msgs.last().unwrap()["role"].as_str(), Some("system"));
+        assert!(first_msgs.last().unwrap()["content"].as_str().unwrap().contains("【PHI发送回退】"));
+        let second_msgs = payloads[1]["messages"].as_array().unwrap();
+        assert!(second_msgs.iter().skip(1).all(|m| m["role"].as_str() != Some("system")), "回退后不得残留任何非首条 system 消息");
+        let last = second_msgs.last().unwrap();
+        assert_eq!(last["role"].as_str(), Some("user"), "回退请求末尾应是合并后的 user 消息");
+        let merged = last["content"].as_str().unwrap();
+        assert!(merged.contains("你好") && merged.contains("【PHI发送回退】"));
+        let deep_pos = merged.find("深插入世界书约束").expect("深插入世界书约束应合并进 user");
+        let phi_pos = merged.find("【PHI发送回退】").expect("PHI 应合并进 user");
+        assert!(deep_pos < phi_pos, "多个尾部 system 应按原顺序合并");
+        assert_eq!(merged.matches("【PHI发送回退】").count(), 1, "回退只保留一份 PHI");
+        assert_eq!(merged.matches("深插入世界书约束").count(), 1, "深插入块只保留一份");
+        assert!(second_msgs.iter().all(|m| !(m["role"].as_str() == Some("system") && m["content"].as_str().map(|c| c.contains("【PHI发送回退】")).unwrap_or(false))), "回退后不再有 PHI system 消息");
+    }
+
+    #[tokio::test]
+    async fn theater_opening_injects_phi_and_retries_when_tail_system_rejected() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        let db = ChatTempDb::new();
+        set_phi_fixture(&db, "【PHI开场白】最靠后规则");
+        {
+            let conn = db.conn();
+            conn.execute("INSERT INTO chats(id,character_id,title,kind,theater_status,created_at,updated_at) VALUES('theater-phi','char-1','舞台','theater','active','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+        }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(json_reject_tail_system_then_ok)).with_state(seen.clone());
+        let base = serve_router(router).await;
+        let _env = install_chat_mock_provider(&db, &base);
+        let state = test_state(&db);
+        generate_and_store_theater_opening(&state, "char-1", "theater-phi").await.unwrap();
+        let payloads = seen.lock().unwrap().clone();
+        assert_eq!(payloads.len(), 2, "开场白非流式路径也应支持末尾 system 被拒绝后的回退");
+        let first_msgs = payloads[0]["messages"].as_array().unwrap();
+        assert_eq!(first_msgs.last().unwrap()["role"].as_str(), Some("system"));
+        assert!(first_msgs.last().unwrap()["content"].as_str().unwrap().contains("【PHI开场白】"));
+        let second_last = payloads[1]["messages"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(second_last["role"].as_str(), Some("user"));
+        assert!(second_last["content"].as_str().unwrap().contains("【PHI开场白】"));
+        let content: String = db.conn().query_row("SELECT content FROM messages WHERE chat_id='theater-phi'", [], |r| r.get(0)).unwrap();
+        assert_eq!(content, "舞台开场白回退成功");
+    }
+
+    #[tokio::test]
+    async fn theater_opening_phi_fallback_uses_auto_raised_prompt_budget() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        let db = ChatTempDb::new();
+        let long_phi = format!("【PHI开场白预算】{}", "规".repeat(6500));
+        set_phi_fixture(&db, &long_phi);
+        {
+            let conn = db.conn();
+            conn.execute("INSERT INTO chats(id,character_id,title,kind,theater_status,created_at,updated_at) VALUES('theater-phi-budget','char-1','小剧场','theater','active','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+        }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(json_reject_tail_system_then_ok)).with_state(seen.clone());
+        let base = serve_router(router).await;
+        let _env = install_chat_mock_provider(&db, &base);
+        let state = test_state(&db);
+        generate_and_store_theater_opening(&state, "char-1", "theater-phi-budget").await.unwrap();
+        let payloads = seen.lock().unwrap().clone();
+        assert_eq!(payloads.len(), 2, "自动扩容后末尾 system 被拒应能完成 PHI 回退重试");
+        let second_last = payloads[1]["messages"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(second_last["role"].as_str(), Some("user"));
+        assert!(second_last["content"].as_str().unwrap().contains("【PHI开场白预算】"), "回退请求必须保留 PHI");
+        let content: String = db.conn().query_row("SELECT content FROM messages WHERE chat_id='theater-phi-budget'", [], |r| r.get(0)).unwrap();
+        assert_eq!(content, "舞台开场白回退成功");
+    }
+
+
+    async fn json_401_with_seen(State(seen): State<Seen>, Json(body): Json<Value>) -> Response {
+        seen.lock().unwrap().push(body);
+        Response::builder().status(StatusCode::UNAUTHORIZED).header("content-type", "application/json")
+            .body(Body::from("{\"error\":{\"message\":\"invalid api key\"}}")).unwrap()
+    }
+
+    async fn json_429_with_seen(State(seen): State<Seen>, Json(body): Json<Value>) -> Response {
+        seen.lock().unwrap().push(body);
+        Response::builder().status(StatusCode::TOO_MANY_REQUESTS).header("content-type", "application/json")
+            .body(Body::from("{\"error\":{\"message\":\"rate limit exceeded\"}}")).unwrap()
+    }
+
+    async fn slow_role_reject_then_ok(State(seen): State<Seen>, Json(body): Json<Value>) -> Response {
+        let n = { let mut guard = seen.lock().unwrap(); guard.push(body); guard.len() };
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        if n == 1 {
+            return Response::builder().status(StatusCode::BAD_REQUEST).header("content-type", "application/json")
+                .body(Body::from("{\"error\":{\"message\":\"messages with role system are not supported\"}}")).unwrap();
+        }
+        Response::builder().status(StatusCode::OK).header("content-type", "application/json")
+            .body(Body::from(json!({"choices":[{"message":{"content":"不应在共享预算内成功"}}]}).to_string())).unwrap()
+    }
+
+    fn phi_fallback_test_messages() -> Vec<Value> {
+        vec![
+            json!({"role": "system", "content": "主系统"}),
+            json!({"role": "user", "content": "你好"}),
+            json!({"role": "system", "content": format!("{}规则", crate::prompt::POST_HISTORY_PREFIX)}),
+        ]
+    }
+
+    #[tokio::test]
+    async fn phi_fallback_does_not_retry_auth_or_rate_limit() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        let db = ChatTempDb::new();
+        let messages = phi_fallback_test_messages();
+        // 401 认证失败：即使错误文本/消息带 PHI 也不回退重试。
+        {
+            let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+            let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(json_401_with_seen)).with_state(seen.clone());
+            let base = serve_router(router).await;
+            let _env = install_chat_mock_provider(&db, &base);
+            let err = chat_completion_with_phi_fallback("main", Some(std::time::Duration::from_secs(2)), &messages, None, |ch, msgs| {
+                json!({"model": ch.default_model, "messages": msgs, "stream": false})
+            }).await.unwrap_err();
+            assert_eq!(err.code, "upstream_4xx");
+            assert_eq!(seen.lock().unwrap().len(), 1, "401 认证失败不得触发 PHI 回退");
+        }
+        // 429 限流：不重试。
+        {
+            let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+            let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(json_429_with_seen)).with_state(seen.clone());
+            let base = serve_router(router).await;
+            let _env = install_chat_mock_provider(&db, &base);
+            let err = chat_completion_with_phi_fallback("main", Some(std::time::Duration::from_secs(2)), &messages, None, |ch, msgs| {
+                json!({"model": ch.default_model, "messages": msgs, "stream": false})
+            }).await.unwrap_err();
+            assert_eq!(err.code, "upstream_429");
+            assert_eq!(seen.lock().unwrap().len(), 1, "429 限流不得触发 PHI 回退");
+        }
+    }
+
+    #[tokio::test]
+    async fn phi_fallback_shares_total_timeout_budget() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        let db = ChatTempDb::new();
+        let messages = phi_fallback_test_messages();
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(slow_role_reject_then_ok)).with_state(seen.clone());
+        let base = serve_router(router).await;
+        let _env = install_chat_mock_provider(&db, &base);
+        let started = Instant::now();
+        let result = chat_completion_with_phi_fallback("main", Some(std::time::Duration::from_millis(600)), &messages, None, |ch, msgs| {
+            json!({"model": ch.default_model, "messages": msgs, "stream": false})
+        }).await;
+        let elapsed = started.elapsed();
+        assert!(result.is_err(), "回退重试应共享 600ms 总预算：第二次请求在剩余预算内完不成，不能成功");
+        assert!(seen.lock().unwrap().len() >= 2, "应已尝试回退请求");
+        assert!(elapsed < std::time::Duration::from_millis(1300), "总耗时不能接近两次预算之和（约 1.2s），实际 {elapsed:?}");
+    }
+
+
+    async fn json_400_invalid_model_with_seen(State(seen): State<Seen>, Json(body): Json<Value>) -> Response {
+        seen.lock().unwrap().push(body);
+        Response::builder().status(StatusCode::BAD_REQUEST).header("content-type", "application/json")
+            .body(Body::from("{\"error\":{\"message\":\"invalid model\"}}")).unwrap()
+    }
+
+    async fn json_400_invalid_message_content_with_seen(State(seen): State<Seen>, Json(body): Json<Value>) -> Response {
+        seen.lock().unwrap().push(body);
+        Response::builder().status(StatusCode::BAD_REQUEST).header("content-type", "application/json")
+            .body(Body::from("{\"error\":{\"message\":\"invalid message content\"}}")).unwrap()
+    }
+
+    async fn json_role_reject_then_500(State(seen): State<Seen>, Json(body): Json<Value>) -> Response {
+        let n = { let mut guard = seen.lock().unwrap(); guard.push(body); guard.len() };
+        if n == 1 {
+            return Response::builder().status(StatusCode::BAD_REQUEST).header("content-type", "application/json")
+                .body(Body::from("{\"error\":{\"message\":\"messages with role system are not allowed\"}}")).unwrap();
+        }
+        Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR).header("content-type", "application/json")
+            .body(Body::from("{\"error\":{\"message\":\"server busy\"}}")).unwrap()
+    }
+
+    async fn sse_stream_options_reject_then_ok(State(seen): State<Seen>, Json(body): Json<Value>) -> Response {
+        seen.lock().unwrap().push(body.clone());
+        if body.get("stream_options").is_some() {
+            return Response::builder().status(StatusCode::BAD_REQUEST).header("content-type", "application/json")
+                .body(Body::from("{\"error\":{\"message\":\"unknown field stream_options\"}}")).unwrap();
+        }
+        Response::builder().status(StatusCode::OK).header("content-type", "text/event-stream")
+            .body(Body::from("data: {\"choices\":[{\"delta\":{\"content\":\"普通回复\"}}]}\n\ndata: [DONE]\n\n")).unwrap()
+    }
+
+    async fn sse_stream_options_then_role_reject(State(seen): State<Seen>, Json(body): Json<Value>) -> Response {
+        seen.lock().unwrap().push(body.clone());
+        if body.get("stream_options").is_some() {
+            return Response::builder().status(StatusCode::BAD_REQUEST).header("content-type", "application/json")
+                .body(Body::from("{\"error\":{\"message\":\"unknown field stream_options\"}}")).unwrap();
+        }
+        Response::builder().status(StatusCode::BAD_REQUEST).header("content-type", "application/json")
+            .body(Body::from("{\"error\":{\"message\":\"messages with role system are not allowed\"}}")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn phi_fallback_does_not_retry_ordinary_bad_request() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        let db = ChatTempDb::new();
+        let messages = phi_fallback_test_messages();
+        for is_model in [true, false] {
+            let needle = if is_model { "invalid model" } else { "invalid message content" };
+            let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+            let router = if is_model {
+                axum::Router::new().route("/v1/chat/completions", axum::routing::post(json_400_invalid_model_with_seen)).with_state(seen.clone())
+            } else {
+                axum::Router::new().route("/v1/chat/completions", axum::routing::post(json_400_invalid_message_content_with_seen)).with_state(seen.clone())
+            };
+            let base = serve_router(router).await;
+            let _env = install_chat_mock_provider(&db, &base);
+            let err = chat_completion_with_phi_fallback("main", Some(std::time::Duration::from_secs(2)), &messages, None, |ch, msgs| {
+                json!({"model": ch.default_model, "messages": msgs, "stream": false})
+            }).await.unwrap_err();
+            assert_eq!(err.code, "upstream_4xx");
+            assert!(err.message.contains(needle), "应保留上游普通 400 信息: {}", err.message);
+            assert_eq!(seen.lock().unwrap().len(), 1, "普通 400（{needle}）不得触发 PHI 回退");
+        }
+    }
+
+    #[tokio::test]
+    async fn phi_fallback_keeps_first_error_when_retry_fails() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        let db = ChatTempDb::new();
+        let messages = phi_fallback_test_messages();
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(json_role_reject_then_500)).with_state(seen.clone());
+        let base = serve_router(router).await;
+        let _env = install_chat_mock_provider(&db, &base);
+        let err = chat_completion_with_phi_fallback("main", Some(std::time::Duration::from_secs(2)), &messages, None, |ch, msgs| {
+            json!({"model": ch.default_model, "messages": msgs, "stream": false})
+        }).await.unwrap_err();
+        assert_eq!(err.code, "upstream_4xx", "回退再次失败必须保留首次错误 code/retryable，不被 5xx 覆盖");
+        assert!(err.message.contains("role") && err.message.contains("not allowed"), "首次错误信息应保留: {}", err.message);
+        assert_eq!(seen.lock().unwrap().len(), 2, "应仅尝试首次与一次回退");
+    }
+
+    #[tokio::test]
+    async fn phi_chat_stream_options_retry_and_phi_fallback_do_not_stack() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        // 1) stream_options 被拒 → 外层去掉 stream_options 重试一次并成功（总计 2 次请求）。
+        {
+            let db = ChatTempDb::new();
+            set_phi_fixture(&db, "【PHI流选项】规则");
+            let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+            let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(sse_stream_options_reject_then_ok)).with_state(seen.clone());
+            let sse = collect_chat_sse_for(&db, router, "client-phi-stream-options-ok", "你好", Some("theater-phi-chat")).await.unwrap();
+            assert!(sse.contains("done"), "外层去掉 stream_options 重试成功后应正常结束: {sse}");
+            let payloads = seen.lock().unwrap().clone();
+            assert_eq!(payloads.len(), 2, "含 PHI 的流式请求最多一次额外请求（总请求数 2）");
+            assert!(payloads[0].get("stream_options").is_some());
+            assert!(payloads[1].get("stream_options").is_none());
+            let tail = payloads[1]["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(tail["role"].as_str(), Some("system"));
+            assert!(tail["content"].as_str().unwrap().contains("【PHI流选项】"));
+        }
+        // 2) stream_options 被拒后去掉重试，但重试遇 role 拒绝：不得再发第三次 PHI 回退。
+        {
+            let db = ChatTempDb::new();
+            set_phi_fixture(&db, "【PHI流选项】规则");
+            let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+            let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(sse_stream_options_then_role_reject)).with_state(seen.clone());
+            let _ = collect_chat_sse_for(&db, router, "client-phi-stream-options-role", "你好", Some("theater-phi-chat")).await;
+            let payloads = seen.lock().unwrap().clone();
+            assert_eq!(payloads.len(), 2, "stream_options 重试与 PHI 回退互斥，每候选最多一次额外请求（不得发 3 次）");
+            assert!(payloads[0].get("stream_options").is_some());
+            assert!(payloads[1].get("stream_options").is_none());
+        }
+    }
+
+
+    #[tokio::test]
+    async fn phi_fallback_respects_input_budget_before_retry() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        let db = ChatTempDb::new();
+        let messages = phi_fallback_test_messages();
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(json_role_reject_then_500)).with_state(seen.clone());
+        let base = serve_router(router).await;
+        let _env = install_chat_mock_provider(&db, &base);
+        let err = chat_completion_with_phi_fallback("main", Some(std::time::Duration::from_secs(2)), &messages, Some(0), |ch, msgs| {
+            json!({"model": ch.default_model, "messages": msgs, "stream": false})
+        }).await.unwrap_err();
+        assert_eq!(err.code, "prompt_budget_exceeded", "合并后重估超预算应返回预算错误");
+        assert_eq!(seen.lock().unwrap().len(), 1, "预算不足时不发第二次回退请求");
+    }
+
+
+    async fn sse_role_reject_then_stream_options_reject(State(seen): State<Seen>, Json(body): Json<Value>) -> Response {
+        let n = { let mut guard = seen.lock().unwrap(); guard.push(body.clone()); guard.len() };
+        if n == 1 {
+            return Response::builder().status(StatusCode::BAD_REQUEST).header("content-type", "application/json")
+                .body(Body::from("{\"error\":{\"message\":\"messages with role system are not allowed\"}}")).unwrap();
+        }
+        if body.get("stream_options").is_some() {
+            return Response::builder().status(StatusCode::BAD_REQUEST).header("content-type", "application/json")
+                .body(Body::from("{\"error\":{\"message\":\"unknown field stream_options\"}}")).unwrap();
+        }
+        Response::builder().status(StatusCode::OK).header("content-type", "text/event-stream")
+            .body(Body::from("data: {\"choices\":[{\"delta\":{\"content\":\"不应有第三次\"}}]}\n\ndata: [DONE]\n\n")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn phi_chat_role_reject_then_stream_options_reject_still_at_most_two_requests() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        let db = ChatTempDb::new();
+        set_phi_fixture(&db, "【PHI反向顺序】规则");
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(sse_role_reject_then_stream_options_reject)).with_state(seen.clone());
+        let _ = collect_chat_sse_for(&db, router, "client-phi-reverse-order", "你好", Some("theater-phi-chat")).await;
+        let payloads = seen.lock().unwrap().clone();
+        assert_eq!(payloads.len(), 2, "先 role 拒绝→PHI 回退后遇 stream_options 拒绝，也不得再触发内部重试发第 3 次");
+        let first_msgs = payloads[0]["messages"].as_array().unwrap();
+        assert_eq!(first_msgs.last().unwrap()["role"].as_str(), Some("system"));
+        assert!(first_msgs.last().unwrap()["content"].as_str().unwrap().contains("【PHI反向顺序】"));
+        let second_msgs = payloads[1]["messages"].as_array().unwrap();
+        assert!(second_msgs.iter().skip(1).all(|m| m["role"].as_str() != Some("system")), "第二次为 PHI 合并后的 messages");
+        let last = second_msgs.last().unwrap();
+        assert_eq!(last["role"].as_str(), Some("user"));
+        assert!(last["content"].as_str().unwrap().contains("【PHI反向顺序】"));
+    }
+
+
+    #[tokio::test]
+    async fn send_message_rejects_unknown_mode_before_upstream() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        let db = ChatTempDb::new();
+        { let conn = db.conn(); insert_prompt_history_fixture(&conn); }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(sse_normal_with_seen)).with_state(seen.clone());
+        let base = serve_router(router).await;
+        let _env = install_chat_mock_provider(&db, &base);
+        let state = test_state(&db);
+        let headers = chat_auth_headers(&state);
+        let mut request = payload_send_request("你好", "client-unknown-mode-send", json!({}));
+        request.mode = "pageant_mode_future".to_string();
+        let resp = send_message(State(state.clone()), headers, AxumPath("char-1".to_string()), Json(request)).await;
+        let err = match resp { Ok(_) => panic!("未知 mode 必须在发送入口以 422 拒绝，不得进入上游/落成 afterglow"), Err(e) => e };
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err.code, "validation_error");
+        assert_eq!(err.message, "invalid mode");
+        assert!(seen.lock().unwrap().is_empty(), "未知 mode 被拒绝前不得调用上游模型");
+    }
+
+
+    #[test]
+    fn prepare_turn_theater_adult_on_break_off_rejects_intimate_and_uses_neutral_note() {
+        let db = ChatTempDb::new();
+        let mut conn = db.conn();
+        insert_prepare_turn_fixture(&conn);
+        conn.execute("UPDATE characters SET age=25, nsfw_enabled=1 WHERE id='char-1'", []).unwrap();
+        conn.execute("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES('nsfw_global_enabled','1','2026-01-01T00:00:00.000Z')", []).unwrap();
+        conn.execute("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES('nsfw_jailbreak_mode','off','2026-01-01T00:00:00.000Z')", []).unwrap();
+        let err = prepare_turn(
+            &mut conn, "char-1", Some("theater-active"), "你好", "client-theater-breakoff-intimate",
+            false, "test-model", 20, 8000, 800, "intimate", false, "off", &[],
+        ).unwrap_err();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "sfw_mode", "破甲 off 时小剧场亲密模式应拒绝");
+        let prep = prepare_turn(
+            &mut conn, "char-1", Some("theater-active"), "你好", "client-theater-breakoff-story",
+            false, "test-model", 20, 8000, 800, "story", false, "off", &[],
+        ).unwrap();
+        assert!(!prep.nsfw_active, "破甲 off 时 adult_prompt_active 应为 false");
+        let system = test_system_text(&prep.messages);
+        assert!(!system.contains("当前处于亲密舞台"), "破甲 off 时 L5 不应注入亲密舞台提示: {system}");
+        assert!(system.contains("当前处于舞台"), "小剧场中性舞台提示应保留: {system}");
+        assert!(!system.contains("内容模式：成人向（18+）") && !system.contains("禁止任何露骨性描写"));
+    }
+
+    #[test]
+    fn log_content_mode_requires_theater_and_break_non_off() {
+        let db = ChatTempDb::new();
+        let conn = db.conn();
+        insert_prompt_history_fixture(&conn);
+        conn.execute("UPDATE characters SET age=25, nsfw_enabled=1 WHERE id='char-1'", []).unwrap();
+        conn.execute("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES('nsfw_global_enabled','1','2026-01-01T00:00:00.000Z')", []).unwrap();
+        conn.execute("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES('nsfw_jailbreak_mode','standard','2026-01-01T00:00:00.000Z')", []).unwrap();
+        assert_eq!(log_content_mode(&db.path, "char-1", "chat-1"), "off", "普通聊天日志内容模式为 off");
+        conn.execute("INSERT INTO chats(id,character_id,title,kind,theater_status,created_at,updated_at) VALUES('theater-log','char-1','小剧场','theater','active','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+        assert_eq!(log_content_mode(&db.path, "char-1", "theater-log"), "standard", "小剧场成人+standard 应返回 standard");
+        conn.execute("UPDATE app_settings SET value='off' WHERE key='nsfw_jailbreak_mode'", []).unwrap();
+        assert_eq!(log_content_mode(&db.path, "char-1", "theater-log"), "off", "破甲 off 时日志内容模式为 off");
+    }
+
+    #[tokio::test]
+    async fn normal_chat_done_does_not_call_adult_growth_extractor_even_when_switches_all_on() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        let db = ChatTempDb::new();
+        {
+            let conn = db.conn();
+            insert_prompt_history_fixture(&conn);
+            conn.execute("UPDATE characters SET age=25, nsfw_enabled=1 WHERE id='char-1'", []).unwrap();
+            conn.execute("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES('nsfw_global_enabled','1','2026-01-01T00:00:00.000Z')", []).unwrap();
+            conn.execute("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES('nsfw_jailbreak_mode','strong','2026-01-01T00:00:00.000Z')", []).unwrap();
+        }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(sse_normal_with_seen)).with_state(seen.clone());
+        let base = serve_router(router).await;
+        let _env = install_chat_mock_provider(&db, &base);
+        // 在 install 之后把 extractor 也指向同一 mock：若普通聊天错误调用成人成长抽取器，会留下第 2 次请求。
+        let providers_path = db.dir.join("providers.json");
+        let channel = json!({
+            "type": "openai", "base_url": base, "api_key_env": TEST_KEY_ENV,
+            "default_model": "mock-model", "timeout_s": 5.0, "stream": true, "max_tokens_field": "max_tokens"
+        });
+        std::fs::write(&providers_path, json!({"main": channel.clone(), "extractor": channel}).to_string()).unwrap();
+        let state = test_state(&db);
+        let headers = chat_auth_headers(&state);
+        let resp = send_message(
+            State(state.clone()), headers, AxumPath("char-1".to_string()),
+            Json(payload_send_request("今天心情怎么样", "client-normal-no-adult-growth", json!({}))),
+        ).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024).await.unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("done"));
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert_eq!(seen.lock().unwrap().len(), 1, "普通聊天即使成人全开，done 后也不得调用成人成长 extractor");
+        let guide: Option<String> = db.conn().query_row("SELECT value FROM app_settings WHERE key='adult_guide_index:char-1'", [], |r| r.get(0)).optional().unwrap();
+        assert!(guide.is_none(), "普通聊天不得改变成人攻略成长进度");
+    }
+
 }

@@ -7,9 +7,16 @@ import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -21,13 +28,22 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -43,17 +59,15 @@ import com.dragon.roleplay.core.RoleplayLog
 import com.dragon.roleplay.core.TokenStore
 import com.dragon.roleplay.data.Character
 import com.dragon.roleplay.data.GenerationBudget
+import com.dragon.roleplay.data.GenerationFieldPolicy
 import com.dragon.roleplay.data.GenerationSettings
 import com.dragon.roleplay.data.Models
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 @Composable
 fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
     val chars = remember { mutableStateListOf<Character>() }
-    val nsfw = remember { mutableStateMapOf<String, Boolean>() }
     val scope = rememberCoroutineScope()
     val currentCid by vm.characterId.collectAsState()
     var identityName by remember { mutableStateOf("我的身份") }
@@ -66,14 +80,12 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
     val currentChatCid by vm.characterId.collectAsState()
     var globalNsfw by remember { mutableStateOf(true) }
     var jailbreakMode by remember { mutableStateOf("standard") }
-    var profanityLevel by remember { mutableStateOf("off") }
     var sexDescription by remember { mutableStateOf("standard") }
     var objectificationLevel by remember { mutableStateOf("off") }
-    var profanityWords by remember { mutableStateOf("") }
     var objectificationWords by remember { mutableStateOf("") }
     var autoIntimate by remember { mutableStateOf(true) }
     var adultTrainingLabel by remember { mutableStateOf("默契") }
-    var lexiconTarget by remember { mutableStateOf<String?>(null) }
+    var lexiconOpen by remember { mutableStateOf(false) }
     var lexiconDraft by remember { mutableStateOf("") }
     var changePwdOpen by remember { mutableStateOf(false) }
     var quickPickOpen by remember { mutableStateOf(false) }
@@ -98,19 +110,17 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                 val st = Models.appSettings(r.body)
                 globalNsfw = st.nsfwGlobalEnabled
                 jailbreakMode = st.nsfwJailbreakMode
-                profanityLevel = st.profanityLevel
                 sexDescription = st.sexDescription
                 objectificationLevel = st.objectificationLevel
-                profanityWords = st.profanityWords
                 objectificationWords = st.objectificationWords
                 autoIntimate = st.autoIntimate
                 adultTrainingLabel = st.adultTrainingLabel
-                // 默认锁定：本机未解锁而服务器全局成人开关仍开着时，设置加载时也幂等关闭一次；
+                // 默认锁定：本机未解锁而服务器全局深度内容开关仍开着时，设置加载时也幂等关闭一次；
                 // 失败只提示错误并保留下次重试，不谎报已关闭，不动逐角色开关与任何数据。
                 if (AdultModePolicy.shouldDisableGlobal(adultUnlocked, st.nsfwGlobalEnabled)) {
                     when (val p = vm.api.patchSettings(nsfwGlobalEnabled = false)) {
                         is ApiResult.Success -> globalNsfw = false
-                        is ApiResult.Failure -> vm.show("关闭全局成人开关失败：${p.code}: ${p.message}")
+                        is ApiResult.Failure -> vm.show("关闭全局深度内容开关失败：${p.code}: ${p.message}")
                     }
                 }
             }
@@ -137,16 +147,6 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
         val shown = activePersona ?: personaList.firstOrNull()
         identityName = shown?.name?.takeIf { it.isNotBlank() } ?: "我的身份"
         identityDesc = if (shown != null) "我的身份 · 点击进入" else "点击管理用户身份"
-        coroutineScope {
-            chars.map { c -> async { c.id to vm.api.growth(c.id) } }
-                .awaitAll().forEach { (id, g) ->
-                    if (g is ApiResult.Success) {
-                        val state = Models.growth(g.body)
-                        vm.growthCache[id] = state
-                        nsfw[id] = state.nsfwEnabled
-                    }
-                }
-        }
     }
     LaunchedEffect(currentCid, adultUnlocked) { reload() }
 
@@ -196,17 +196,37 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                         Text("只存在这台手机上，下一次聊天生效；没动过的项跟随服务端默认。",
                             fontSize = 10.5.sp, color = Wx.Sub, lineHeight = 15.sp,
                             modifier = Modifier.padding(top = 8.dp))
-                        GenSlider("温度", gen.temperature, 0.8f, 0f..2f, "%.2f") { vm.setGeneration(gen.copy(temperature = it)) }
-                        GenSlider("Top P", gen.topP, 1f, 0f..1f, "%.2f") { vm.setGeneration(gen.copy(topP = it)) }
-                        GenSlider("频率惩罚", gen.frequencyPenalty, 0f, -2f..2f, "%.2f") { vm.setGeneration(gen.copy(frequencyPenalty = it)) }
-                        GenSlider("存在惩罚", gen.presencePenalty, 0f, -2f..2f, "%.2f") { vm.setGeneration(gen.copy(presencePenalty = it)) }
-                        GenIntSlider("最大回复长度", GenerationBudget.clampMaxTokens(gen.maxTokens, gen.promptBudgetTokens), 800,
-                            GenerationBudget.MIN_TOKENS..GenerationBudget.maxTokensCeiling(gen.promptBudgetTokens)) { vm.setGeneration(gen.copy(maxTokens = it)) }
-                        GenIntSlider("上下文预算", gen.promptBudgetTokens, GenerationBudget.DEFAULT_PROMPT_BUDGET_UI, GenerationBudget.PROMPT_BUDGET_MIN..GenerationBudget.PROMPT_BUDGET_MAX) { v ->
-                            // 调整预算时按服务端上限收敛回复长度；提示词放不下时由服务端自动缩短本轮回复长度。
-                            vm.setGeneration(gen.copy(promptBudgetTokens = v, maxTokens = GenerationBudget.clampMaxTokens(gen.maxTokens, v)))
+                        GenFloatRow("温度", gen.temperature, 0.8f, GenerationFieldPolicy.TEMPERATURE_RANGE) {
+                            vm.setGeneration(gen.copy(temperature = it))
                         }
-                        GenIntSlider("历史消息条数", gen.promptHistoryMax, 20, 1..100) { vm.setGeneration(gen.copy(promptHistoryMax = it)) }
+                        GenFloatRow("Top P", gen.topP, 1f, GenerationFieldPolicy.TOP_P_RANGE) {
+                            vm.setGeneration(gen.copy(topP = it))
+                        }
+                        GenFloatRow("频率惩罚", gen.frequencyPenalty, 0f, GenerationFieldPolicy.PENALTY_RANGE) {
+                            vm.setGeneration(gen.copy(frequencyPenalty = it))
+                        }
+                        GenFloatRow("存在惩罚", gen.presencePenalty, 0f, GenerationFieldPolicy.PENALTY_RANGE) {
+                            vm.setGeneration(gen.copy(presencePenalty = it))
+                        }
+                        GenIntRow(
+                            "最大回复长度",
+                            GenerationBudget.clampMaxTokens(gen.maxTokens, gen.promptBudgetTokens),
+                            800,
+                            GenerationFieldPolicy.intRangeFor("max_tokens", gen.promptBudgetTokens),
+                        ) { vm.setGeneration(gen.copy(maxTokens = it)) }
+                        GenIntRow(
+                            "上下文预算",
+                            gen.promptBudgetTokens,
+                            GenerationBudget.DEFAULT_PROMPT_BUDGET_UI,
+                            GenerationFieldPolicy.intRangeFor("prompt_budget_tokens", gen.promptBudgetTokens),
+                        ) { v ->
+                            // 调整预算时仍按 GenerationBudget 规则 clamp 最大回复长度；提示词放不下时由服务端自动扩容。
+                            if (v != null) vm.setGeneration(GenerationFieldPolicy.applyPromptBudgetUpdate(gen, v))
+                            else vm.setGeneration(gen.copy(promptBudgetTokens = null, maxTokens = GenerationBudget.clampMaxTokens(gen.maxTokens, null)))
+                        }
+                        GenIntRow("历史消息条数", gen.promptHistoryMax, 20, GenerationFieldPolicy.HISTORY_RANGE) {
+                            vm.setGeneration(gen.copy(promptHistoryMax = it))
+                        }
                         Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.End) {
                             TextButton(onClick = { vm.setGeneration(GenerationSettings()) }) {
                                 Text("全部恢复默认", fontSize = 12.sp, color = Wx.Sub)
@@ -375,7 +395,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                     Modifier.fillMaxWidth().clickable { adultOpen = !adultOpen }.padding(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("成人内容（18+）", fontSize = 11.5.sp, color = Wx.Sub)
+                    Text("深度内容", fontSize = 11.5.sp, color = Wx.Sub)
                     Spacer(Modifier.weight(1f))
                     Text(if (adultOpen) "⌃" else "⌄", fontSize = 14.sp, color = Wx.Sub)
                 }
@@ -383,8 +403,8 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                     HorizontalDivider(color = Color(0xFFF2F2F2))
                     Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text("成人内容 · 全局", fontSize = 13.5.sp, color = Wx.Text)
-                            Text("关闭后所有角色都只写非成人内容；开关保存在服务器。",
+                            Text("深度内容 · 全局", fontSize = 13.5.sp, color = Wx.Text)
+                            Text("关闭后所有角色都只写非深度内容；开关保存在服务器。",
                                 fontSize = 10.5.sp, color = Wx.Sub, lineHeight = 15.sp)
                         }
                         Switch(checked = globalNsfw, onCheckedChange = { v ->
@@ -393,7 +413,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                                 when (val r = vm.api.patchSettings(nsfwGlobalEnabled = v)) {
                                     is ApiResult.Success -> {
                                         globalNsfw = v
-                                        // 方案第7条：从开→关成功后收起成人设置区并重新锁定本机；再次修改需重新解锁。
+                                        // 方案第7条：从开→关成功后收起深度内容设置区并重新锁定本机；再次修改需重新解锁。
                                         if (AdultModePolicy.shouldHideAfterGlobalDisabled(wasEnabled, v)) {
                                             adultOpen = false
                                             vm.setAdultUnlocked(false)
@@ -407,7 +427,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                     }
                     HorizontalDivider(color = Color(0xFFF2F2F2))
                     Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                        Text("成人模式第二轴称呼", fontSize = 13.5.sp, color = Wx.Text)
+                        Text("第二轴称呼", fontSize = 13.5.sp, color = Wx.Text)
                         Text("只影响界面显示；默认“默契”，也可显示“驯服/臣服”。底层阶段与功能不变。",
                             fontSize = 10.5.sp, color = Wx.Sub, modifier = Modifier.padding(top = 2.dp, bottom = 6.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -428,8 +448,8 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                     }
                     HorizontalDivider(color = Color(0xFFF2F2F2))
                     Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                        Text("破甲强度", fontSize = 13.5.sp, color = Wx.Text)
-                        Text("关闭=只写非成人内容；标准/强=按档位追加成人向叙事指令。",
+                        Text("表达强度", fontSize = 13.5.sp, color = Wx.Text)
+                        Text("关闭=不追加 App 表达强度指令，也不注入角色卡后置指令（PHI）；标准/强=只在深度内容开启的小剧场按档位追加叙事指令和角色卡后置指令；普通聊天不追加任何 App 深度内容/非深度内容指令。",
                             fontSize = 10.5.sp, color = Wx.Sub, modifier = Modifier.padding(top = 2.dp, bottom = 6.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf("off" to "关闭", "standard" to "标准", "strong" to "强").forEach { (mode, label) ->
@@ -445,19 +465,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                         }
                     }
                     HorizontalDivider(color = Color(0xFFF2F2F2))
-                    LevelRow("脏话程度", listOf("off" to "关闭", "light" to "轻度", "medium" to "中等", "heavy" to "重度"),
-                        profanityLevel, onPick = { v ->
-                            scope.launch {
-                                when (val r = vm.api.patchSettings(profanityLevel = v)) {
-                                    is ApiResult.Success -> profanityLevel = v
-                                    is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
-                                }
-                            }
-                        }, extraLabel = "脏话词库", onExtra = {
-                            lexiconTarget = "profanity"; lexiconDraft = profanityWords
-                        })
-                    HorizontalDivider(color = Color(0xFFF2F2F2))
-                    LevelRow("性爱描写", listOf("subtle" to "含蓄", "standard" to "标准", "explicit" to "露骨", "detailed" to "极详尽"),
+                    LevelRow("描写程度", listOf("subtle" to "含蓄", "standard" to "标准", "card" to "随角色卡"),
                         sexDescription, onPick = { v ->
                             scope.launch {
                                 when (val r = vm.api.patchSettings(sexDescription = v)) {
@@ -467,7 +475,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                             }
                         })
                     HorizontalDivider(color = Color(0xFFF2F2F2))
-                    LevelRow("物化程度", listOf("off" to "关闭", "light" to "轻度", "medium" to "中等", "heavy" to "重度"),
+                    LevelRow("场景用语", listOf("off" to "关闭", "light" to "轻度", "card" to "随角色卡"),
                         objectificationLevel, onPick = { v ->
                             scope.launch {
                                 when (val r = vm.api.patchSettings(objectificationLevel = v)) {
@@ -475,66 +483,37 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                                     is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
                                 }
                             }
-                        }, extraLabel = "物化词库", onExtra = {
-                            lexiconTarget = "objectification"; lexiconDraft = objectificationWords
+                        }, extraLabel = "场景用语词库", onExtra = {
+                            lexiconOpen = true; lexiconDraft = objectificationWords
                         })
                     HorizontalDivider(color = Color(0xFFF2F2F2))
-                    chars.forEach { c ->
-                        val locked = vm.growthCache[c.id]?.nsfwLocked == true
-                        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text("${c.name} · 允许成人内容", fontSize = 13.5.sp, color = Wx.Text)
-                                Text(
-                                    when {
-                                        locked -> "未满 18 岁：仅非成人内容，开关已锁定"
-                                        nsfw[c.id] == true -> "开：可写成人内容"
-                                        else -> "关：只写非成人内容"
-                                    },
-                                    fontSize = 10.5.sp, color = Wx.Sub,
-                                )
-                            }
-                            Switch(
-                                checked = !locked && nsfw[c.id] == true,
-                                enabled = !locked,
-                                onCheckedChange = { v ->
-                                    scope.launch {
-                                        when (val r = vm.api.patchCharacter(c.id, nsfwEnabled = v)) {
-                                            is ApiResult.Success -> nsfw[c.id] = v
-                                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
-                                        }
-                                    }
-                                },
-                            )
-                        }
-                        HorizontalDivider(color = Color(0xFFF2F2F2))
+                    SetLinkRow("深度角色管理", "管理每个角色的深度内容开关与角色卡后置指令（PHI）") {
+                        nav.navigate(Routes.ADULT_CHARACTERS)
                     }
-                    if (chars.isEmpty()) Text("还没有角色", fontSize = 12.sp, color = Wx.Sub,
-                        modifier = Modifier.padding(12.dp))
                     HorizontalDivider(color = Color(0xFFF2F2F2))
                     Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                        Text("关闭全局成人开关并隐藏这台手机上的成人设置；不会删除角色、聊天记录或逐角色开关。",
+                        Text("关闭全局深度内容开关并隐藏这台手机上的深度内容设置；不会删除角色、聊天记录或逐角色开关。",
                             fontSize = 10.5.sp, color = Wx.Sub, lineHeight = 15.sp)
                         TextButton(
                             enabled = !hidingAdult,
                             onClick = {
                                 scope.launch {
                                     hidingAdult = true
-                                    // 先成功关闭全局成人开关，再清除本机解锁状态；失败时保持现状并提示。
+                                    // 先成功关闭全局深度内容开关，再清除本机解锁状态；失败时保持现状并提示。
                                     when (val r = vm.api.patchSettings(nsfwGlobalEnabled = false)) {
                                         is ApiResult.Success -> {
                                             globalNsfw = false
                                             vm.setAdultUnlocked(false)
                                             adultOpen = false
-                                            vm.show("已重新隐藏成人模式")
+                                            vm.show("已隐藏深度内容设置")
                                         }
-                                        is ApiResult.Failure -> vm.show("关闭全局成人开关失败：${r.code}: ${r.message}")
+                                        is ApiResult.Failure -> vm.show("关闭全局深度内容开关失败：${r.code}: ${r.message}")
                                     }
                                     hidingAdult = false
                                 }
                             },
                             contentPadding = PaddingValues(0.dp),
-                        ) { Text("重新隐藏成人模式", fontSize = 13.sp, color = Wx.Danger) }
+                        ) { Text("隐藏深度内容设置", fontSize = 13.sp, color = Wx.Danger) }
                     }
                 }
             }
@@ -575,14 +554,13 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
         )
     }
 
-    if (lexiconTarget != null) {
-        val target = lexiconTarget!!
+    if (lexiconOpen) {
         WxAlertDialog(
-            onDismissRequest = { lexiconTarget = null },
-            title = { Text(if (target == "profanity") "脏话词库" else "物化词库") },
+            onDismissRequest = { lexiconOpen = false },
+            title = { Text("场景用语词库") },
             text = {
                 Column {
-                    Text("用分号分隔，例如：词一；词二；词三。可混用分号和换行，最多 400 字；只在该程度开启且处于成人场景时生效。",
+                    Text("用分号分隔，例如：词一；词二；词三。可混用分号和换行，最多 400 字；只在场景用语为轻度且处于深度内容场景时生效。",
                         fontSize = 11.sp, color = Wx.Sub)
                     Spacer(Modifier.height(6.dp))
                     // 不在客户端硬切 400 字：由服务器统一整理并按完整词截断。
@@ -594,10 +572,8 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
             confirmButton = {
                 TextButton(onClick = {
                     scope.launch {
-                        val key = lexiconApiKey(target)
-                        val r = if (target == "profanity")
-                            vm.api.patchSettings(profanityWords = lexiconDraft)
-                        else vm.api.patchSettings(objectificationWords = lexiconDraft)
+                        val key = "nsfw_objectification_words"
+                        val r = vm.api.patchSettings(objectificationWords = lexiconDraft)
                         when (r) {
                             is ApiResult.Success -> {
                                 // 本地显示以服务器整理后的结果为准；响应不含词库字段时重新 GET 一次设置。
@@ -606,9 +582,9 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                                     (vm.api.settings() as? ApiResult.Success)?.let { lexiconFieldFromBody(it.body, key) }
                                 } else null
                                 val shown = resolvedLexiconAfterSave(fromPatch, fromRefresh, lexiconDraft)
-                                if (target == "profanity") profanityWords = shown else objectificationWords = shown
+                                objectificationWords = shown
                                 lexiconDraft = shown
-                                lexiconTarget = null; vm.show("已保存")
+                                lexiconOpen = false; vm.show("已保存")
                             }
                             is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
                         }
@@ -619,18 +595,17 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                 Row {
                     TextButton(onClick = {
                         scope.launch {
-                            val r = if (target == "profanity") vm.api.patchSettings(profanityWords = "")
-                            else vm.api.patchSettings(objectificationWords = "")
+                            val r = vm.api.patchSettings(objectificationWords = "")
                             when (r) {
                                 is ApiResult.Success -> {
-                                    if (target == "profanity") profanityWords = "" else objectificationWords = ""
-                                    lexiconDraft = ""; lexiconTarget = null; vm.show("已清空")
+                                    objectificationWords = ""
+                                    lexiconDraft = ""; lexiconOpen = false; vm.show("已清空")
                                 }
                                 is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
                             }
                         }
                     }) { Text("清空", color = Wx.Danger) }
-                    TextButton(onClick = { lexiconTarget = null }) { Text("取消", color = Wx.Sub) }
+                    TextButton(onClick = { lexiconOpen = false }) { Text("取消", color = Wx.Sub) }
                 }
             },
         )
@@ -716,7 +691,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                             modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
                         )
                     }
-                    // 仅 App 版本号这一行可连点；前 1–9 下不显示任何成人提示，第 10 下弹确认框。
+                    // 仅 App 版本号这一行可连点；前 1–9 下不显示任何深度内容提示，第 10 下弹确认框。
                     Text(
                         "App 版本号：${appVersion.ifBlank { "—" }}",
                         fontSize = 14.sp, color = Wx.Text, textAlign = TextAlign.Center,
@@ -750,7 +725,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
             },
             text = {
                 Text(
-                    "成人模式仅限 18 岁以上使用，是否解锁？",
+                    "深度内容仅限 18 岁以上使用，是否解锁？",
                     fontSize = 14.sp, color = Wx.Text, textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                 )
@@ -761,7 +736,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                     adultUnlockConfirmOpen = false
                     vm.setAdultUnlocked(true)
                     adultOpen = true
-                    vm.show("成人模式已解锁")
+                    vm.show("深度内容已解锁")
                 }) { Text("解锁", color = Wx.Green) }
             },
             dismissButton = {
@@ -813,34 +788,170 @@ private fun LevelRow(label: String, options: List<Pair<String, String>>, value: 
 }
 
 @Composable
-private fun GenSlider(label: String, value: Float?, default: Float,
-                      range: ClosedFloatingPointRange<Float>, fmt: String,
-                      onChange: (Float?) -> Unit) {
-    Column(Modifier.padding(horizontal = 12.dp, vertical = 2.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(label, fontSize = 13.5.sp, color = Wx.Text, modifier = Modifier.weight(1f))
-            if (value != null) TextButton(onClick = { onChange(null) }) { Text("还原", fontSize = 11.sp, color = Wx.Sub) }
-            Text(if (value == null) "默认 ${fmt.format(default)}" else fmt.format(value), fontSize = 11.sp, color = Wx.Sub)
+private fun GenFloatRow(
+    label: String, value: Float?, default: Float,
+    range: ClosedFloatingPointRange<Float>, onChange: (Float?) -> Unit,
+) {
+    val current = (value ?: default).coerceIn(range.start, range.endInclusive)
+    var draft by remember(label, current) { mutableStateOf(GenerationFieldPolicy.formatFloat(current)) }
+    LaunchedEffect(current) { draft = GenerationFieldPolicy.formatFloat(current) }
+    fun commit() {
+        val parsed = GenerationFieldPolicy.parseClampedFloat(draft, range)
+        if (parsed == null) draft = GenerationFieldPolicy.formatFloat(current)
+        else {
+            draft = GenerationFieldPolicy.formatFloat(parsed)
+            onChange(parsed)
         }
-        Slider(value = value ?: default, onValueChange = { onChange(it) }, valueRange = range, modifier = Modifier.fillMaxWidth())
+    }
+    Column(Modifier.padding(horizontal = 12.dp, vertical = 1.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(label, fontSize = 13.5.sp, color = Wx.Text)
+            Spacer(Modifier.width(6.dp))
+            Text("默认 ${GenerationFieldPolicy.formatFloat(default)}", fontSize = 10.5.sp, color = Wx.Sub)
+            Spacer(Modifier.weight(1f))
+            if (value != null) {
+                Text("还原", fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.clickable {
+                    draft = GenerationFieldPolicy.formatFloat(default)
+                    onChange(null)
+                }.padding(2.dp))
+            }
+        }
+        Row(Modifier.fillMaxWidth().padding(top = 1.dp), verticalAlignment = Alignment.CenterVertically) {
+            CompactGenSlider(
+                value = current,
+                range = range,
+                onChange = { onChange(GenerationFieldPolicy.round2(it)) },
+                modifier = Modifier.weight(1f).height(20.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+            GenNumberInput(draft, { draft = it }, { commit() }, decimal = true)
+        }
     }
 }
 
 @Composable
-private fun GenIntSlider(label: String, value: Int?, default: Int, range: IntRange, onChange: (Int?) -> Unit) {
-    Column(Modifier.padding(horizontal = 12.dp, vertical = 2.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(label, fontSize = 13.5.sp, color = Wx.Text, modifier = Modifier.weight(1f))
-            if (value != null) TextButton(onClick = { onChange(null) }) { Text("还原", fontSize = 11.sp, color = Wx.Sub) }
-            Text(if (value == null) "默认 $default" else value.toString(), fontSize = 11.sp, color = Wx.Sub)
+private fun GenIntRow(
+    label: String, value: Int?, default: Int, range: IntRange, onChange: (Int?) -> Unit,
+) {
+    val current = (value ?: default).coerceIn(range.first, range.last)
+    var draft by remember(label, current) { mutableStateOf(current.toString()) }
+    LaunchedEffect(current) { draft = current.toString() }
+    fun commit() {
+        val parsed = GenerationFieldPolicy.parseClampedInt(draft, range)
+        if (parsed == null) draft = current.toString()
+        else {
+            draft = parsed.toString()
+            onChange(parsed)
         }
-        Slider(value = (value ?: default).toFloat(), onValueChange = { onChange(it.toInt()) },
-            valueRange = range.first.toFloat()..range.last.toFloat(), modifier = Modifier.fillMaxWidth())
+    }
+    Column(Modifier.padding(horizontal = 12.dp, vertical = 1.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(label, fontSize = 13.5.sp, color = Wx.Text)
+            Spacer(Modifier.width(6.dp))
+            Text("默认 $default", fontSize = 10.5.sp, color = Wx.Sub)
+            Spacer(Modifier.weight(1f))
+            if (value != null) {
+                Text("还原", fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.clickable {
+                    draft = default.toString()
+                    onChange(null)
+                }.padding(2.dp))
+            }
+        }
+        Row(Modifier.fillMaxWidth().padding(top = 1.dp), verticalAlignment = Alignment.CenterVertically) {
+            CompactGenSlider(
+                value = current.toFloat(),
+                range = range.first.toFloat()..range.last.toFloat(),
+                onChange = { onChange(it.roundToInt().coerceIn(range.first, range.last)) },
+                modifier = Modifier.weight(1f).height(20.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+            GenNumberInput(draft, { draft = it }, { commit() }, decimal = false)
+        }
     }
 }
 
-internal fun lexiconApiKey(target: String): String =
-    if (target == "profanity") "nsfw_profanity_words" else "nsfw_objectification_words"
+@Composable
+private fun CompactGenSlider(
+    value: Float, range: ClosedFloatingPointRange<Float>,
+    onChange: (Float) -> Unit, modifier: Modifier = Modifier,
+) {
+    val density = LocalDensity.current
+    val thumbRadius = with(density) { 6.dp.toPx() }
+    val trackWidth = with(density) { 3.dp.toPx() }
+    var widthPx by remember { mutableStateOf(0f) }
+    val span = (range.endInclusive - range.start).coerceAtLeast(0.0001f)
+    fun fractionFor(x: Float): Float {
+        val start = thumbRadius
+        val end = (widthPx - thumbRadius).coerceAtLeast(start + 1f)
+        return ((x - start) / (end - start)).coerceIn(0f, 1f)
+    }
+    fun update(x: Float) {
+        if (widthPx <= 0f) return
+        onChange((range.start + fractionFor(x) * span).coerceIn(range.start, range.endInclusive))
+    }
+    Canvas(
+        Modifier.then(modifier).height(20.dp)
+            .onSizeChanged { widthPx = it.width.toFloat() }
+            .pointerInput(range, widthPx) { detectTapGestures { update(it.x) } }
+            .pointerInput(range, widthPx) {
+                detectDragGestures { change, _ ->
+                    change.consume()
+                    update(change.position.x)
+                }
+            },
+    ) {
+        if (size.width <= 0f) return@Canvas
+        val centerY = size.height / 2f
+        val start = thumbRadius
+        val end = (size.width - thumbRadius).coerceAtLeast(start + 1f)
+        val fraction = ((value - range.start) / span).coerceIn(0f, 1f)
+        val thumbX = start + (end - start) * fraction
+        drawLine(Color(0xFFE5E5E5), Offset(start, centerY), Offset(end, centerY), strokeWidth = trackWidth, cap = StrokeCap.Round)
+        drawLine(Wx.Green, Offset(start, centerY), Offset(thumbX, centerY), strokeWidth = trackWidth, cap = StrokeCap.Round)
+        drawCircle(Wx.Green, radius = thumbRadius, center = Offset(thumbX, centerY))
+    }
+}
+
+@Composable
+private fun GenNumberInput(
+    text: String, onTextChange: (String) -> Unit, onCommit: () -> Unit, decimal: Boolean,
+) {
+    val focusManager = LocalFocusManager.current
+    var hadFocus by remember { mutableStateOf(false) }
+    val keyboard = KeyboardOptions(
+        keyboardType = if (decimal) KeyboardType.Decimal else KeyboardType.Number,
+        imeAction = ImeAction.Done,
+    )
+    BasicTextField(
+        value = text,
+        onValueChange = { input ->
+            // 允许数字、小数点和负号，其它字符不进入输入框。
+            val filtered = input.filter { it.isDigit() || it == '.' || it == '-' }.take(10)
+            onTextChange(filtered)
+        },
+        singleLine = true,
+        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp, color = Wx.Text, textAlign = TextAlign.End),
+        keyboardOptions = keyboard,
+        keyboardActions = KeyboardActions(onDone = {
+            hadFocus = false
+            onCommit()
+            focusManager.clearFocus()
+        }),
+        modifier = Modifier.width(58.dp).height(26.dp)
+            .onFocusChanged { state ->
+                if (state.isFocused) hadFocus = true
+                else if (hadFocus) {
+                    hadFocus = false
+                    onCommit()
+                }
+            }
+            .border(1.dp, Color(0xFFDADADA), RoundedCornerShape(6.dp))
+            .padding(horizontal = 6.dp),
+        decorationBox = { inner ->
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterEnd) { inner() }
+        },
+    )
+}
 
 private fun lexiconFieldFromBody(body: String, key: String): String? = try {
     val o = org.json.JSONObject(body)

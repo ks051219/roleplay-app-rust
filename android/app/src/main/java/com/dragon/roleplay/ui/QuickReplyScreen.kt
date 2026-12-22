@@ -53,7 +53,7 @@ fun QuickReplyScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
         Column(padding.fillMaxSize().padding(12.dp)) {
             Text("点按直接发送 · 长按填入输入框 · 只存在本机，按角色分开",
                 fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(bottom = 4.dp))
-            Text("设为「开场一次 / 每轮」的快捷回复会在舞台里自动作为幕后指令带给 AI，不显示为聊天消息；点按发送 / 长按填入仍按原文当消息发。",
+            Text("设为「开场一次 / 每轮」的快捷回复会在小剧场里自动作为幕后指令带给 AI，不显示为聊天消息；点按发送 / 长按填入仍按原文当消息发。",
                 fontSize = 10.5.sp, color = Wx.Sub, lineHeight = 15.sp, modifier = Modifier.padding(bottom = 8.dp))
             if (items.isEmpty()) {
                 Text("还没有快捷回复，点右上角「＋ 新建」", fontSize = 13.sp, color = Wx.Sub,

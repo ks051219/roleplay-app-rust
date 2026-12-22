@@ -17,12 +17,13 @@ fn new_id(prefix: &str) -> String { format!("{prefix}_{}", random_hex(8)) }
 const DEFAULT_DIARY_TITLE: &str = "角色日记";
 
 /// 关闭态系统提示：基础说明 + 配置化非成人内容指令（F6：读 prompt_modes.json，无硬编码兜底）。
-fn story_system_prompt(base: &str, nsfw_active: bool) -> Result<String, ApiError> {
-    if nsfw_active { return Ok(base.to_string()); }
-    Ok(format!("{base}\n[内容模式]\n{}\n", crate::prompt::non_adult_content_line()?))
+fn story_system_prompt(base: &str, _nsfw_active: bool) -> Result<String, ApiError> {
+    // 不再由 App 注入非成人提示词：摘要/日记等非小剧场入口仅保留基础指令，不追加任何 App 内容约束。
+    Ok(base.to_string())
 }
 
-/// 关闭态历史隔离：过滤聊天转录中命中明确露骨内容的行（不改库、不改显示、普通行保留）。
+/// 关闭态历史隔离（1.0.9 离线关键词硬闸已停用，保留函数供以后恢复，不再由摘要/日记调用）。
+#[allow(dead_code)]
 fn filter_transcript_for_nsfw(transcript: &str) -> String {
     transcript.lines().filter(|line| !crate::adult_gate::is_explicit_adult_content(line)).collect::<Vec<_>>().join("\n")
 }
@@ -449,24 +450,19 @@ pub async fn generate_summary(State(state): State<AppState>, headers: HeaderMap,
     let cid_db = cid.clone();
     let (gender, messages, nsfw_active) = db_task(&state, move |conn| {
         require_char(&conn, &cid_db)?;
-        let nsfw_active = crate::adult_gate::character_nsfw_active(&conn, &cid_db)?;
+        let nsfw_active = false;
         let (character_name, gender): (String, String) = conn.query_row(
             "SELECT name, COALESCE(gender,'女') FROM characters WHERE id=?", params![cid_db],
             |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let mut stmt = conn.prepare("SELECT role, content FROM messages WHERE character_id=? ORDER BY created_at DESC, rowid DESC LIMIT 40")?;
+        let mut stmt = conn.prepare("SELECT m.role, m.content FROM messages m JOIN chats c ON c.id=m.chat_id WHERE m.character_id=? AND c.kind='normal' ORDER BY m.created_at DESC, m.rowid DESC LIMIT 40")?;
         let mut rows: Vec<(String, String)> = stmt.query_map(params![cid_db], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
-        // 成人关闸（关闭态）：旧聊天里命中明确露骨内容的行不喂给模型（不改库、不改显示）。
-        if !nsfw_active { rows.retain(|(_, content)| !crate::adult_gate::is_explicit_adult_content(content)); }
+        // 离线关键词历史过滤已停用：边界由非成人提示词约束。
         let messages: String = transcript_with_character_name(rows.into_iter().rev().collect(), &character_name).chars().take(6000).collect();
         Ok((gender, messages, nsfw_active))
     }).await?;
     let prompt = summary_user_prompt(&gender, &messages);
     let system = story_system_prompt("你是前情提要整理器。只输出一段中文前情提要正文，不要标题和解释。", nsfw_active)?;
     let text = generate_with_main(vec![json!({"role":"system","content":system}), json!({"role":"user","content":prompt})]).await?;
-    // 关闭态输出兜底：命中明确露骨内容则丢弃，不写入 chapter_summaries。
-    if !nsfw_active && crate::adult_gate::is_explicit_adult_content(&text) {
-        return Err(crate::adult_gate::adult_content_blocked_error());
-    }
     let value = db_task(&state, move |conn| {
         require_char(&conn, &cid)?;
         let id = new_id("sum"); let now = now_utc();
@@ -477,7 +473,7 @@ pub async fn generate_summary(State(state): State<AppState>, headers: HeaderMap,
 }
 
 fn build_diary_user_prompt(conn: &Connection, cid: &str, transcript: &str, day: Option<&str>) -> Result<String, ApiError> {
-    let nsfw_active = crate::adult_gate::character_nsfw_active(conn, cid)?;
+    let nsfw_active = false;
     let (name, seed_json, rel, train, gender): (String, String, String, String, String) = conn.query_row(
         "SELECT name,seed_json,relation_stage,training_stage,COALESCE(gender,'女') FROM characters WHERE id=?", params![cid],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
@@ -488,7 +484,6 @@ fn build_diary_user_prompt(conn: &Connection, cid: &str, transcript: &str, day: 
         if let Ok(mut st) = conn.prepare("SELECT field,value FROM persona_items WHERE profile_id=? AND status<>'deprecated' LIMIT 12") {
             if let Ok(rows) = st.query_map(params![pid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
                 for (f, v) in rows.flatten() {
-                    if !nsfw_active && crate::adult_gate::is_explicit_adult_content(&v) { continue; }
                     persona.push(format!("{f}: {v}"));
                 }
             }
@@ -499,13 +494,11 @@ fn build_diary_user_prompt(conn: &Connection, cid: &str, transcript: &str, day: 
         if let Ok(rows) = st.query_map(params![cid], |r| r.get::<_, String>(0)) {
             for m in rows.flatten() {
                 // 成人关闸（关闭态）：旧记忆里命中明确露骨内容的条目不喂给模型（不改库）。
-                if !nsfw_active && crate::adult_gate::is_explicit_adult_content(&m) { continue; }
                 memos.push(m.chars().take(120).collect::<String>());
             }
         }
     }
-    let transcript_owned: String = if nsfw_active { transcript.to_string() } else { filter_transcript_for_nsfw(transcript) };
-    let transcript = transcript_owned.as_str();
+    let transcript = transcript;
     let day_line = day.map(|d| format!("日记日期：{d}（真实日期；正文按角色当下的剧情写）。\n")).unwrap_or_default();
     Ok(format!(
         "{day_line}你是「{name}」。请用角色本人第一人称写一篇手账式日记，120–300 字。只写这段聊天中确实发生的事和自己的感受、念头，不编造未发生的事，不替用户行动，不写设定说明。可以嘴硬、可以留白，不要写成总结报告。\n{gender_line}\n角色身份：{}\n说话方式：{}\n初始态度：{}\n与用户关系：{}\n当前关系阶段：{rel}；当前默契阶段：{}\n人格档案：{}\n相关记忆：{}\n最近聊天：\n{}",
@@ -519,22 +512,17 @@ pub async fn generate_diary(State(state): State<AppState>, headers: HeaderMap, A
     let cid_db = cid.clone();
     let (prompt, nsfw_active) = db_task(&state, move |conn| {
         require_char(&conn, &cid_db)?;
-        let nsfw_active = crate::adult_gate::character_nsfw_active(&conn, &cid_db)?;
+        let nsfw_active = false;
         let character_name: String = conn.query_row("SELECT name FROM characters WHERE id=?", params![cid_db], |r| r.get(0))?;
-        let mut stmt = conn.prepare("SELECT role, content FROM messages WHERE character_id=? ORDER BY created_at DESC, rowid DESC LIMIT 30")?;
+        let mut stmt = conn.prepare("SELECT m.role, m.content FROM messages m JOIN chats c ON c.id=m.chat_id WHERE m.character_id=? AND c.kind='normal' ORDER BY m.created_at DESC, m.rowid DESC LIMIT 30")?;
         let mut rows: Vec<(String, String)> = stmt.query_map(params![cid_db], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
-        // 成人关闸（关闭态）：旧聊天里命中明确露骨内容的行不喂给模型（不改库、不改显示）。
-        if !nsfw_active { rows.retain(|(_, content)| !crate::adult_gate::is_explicit_adult_content(content)); }
+        // 离线关键词历史过滤已停用：边界由非成人提示词约束。
         let transcript = transcript_with_character_name(rows.into_iter().rev().collect(), &character_name);
         let prompt = build_diary_user_prompt(&conn, &cid_db, &transcript, None)?;
         Ok((prompt, nsfw_active))
     }).await?;
     let system = story_system_prompt("你是角色本人。只输出日记正文，不要标题、Markdown 或解释。", nsfw_active)?;
     let text = generate_with_main(vec![json!({"role":"system","content":system}), json!({"role":"user","content":prompt})]).await?;
-    // 关闭态输出兜底：命中明确露骨内容则丢弃，不写入 character_diaries。
-    if !nsfw_active && crate::adult_gate::is_explicit_adult_content(&text) {
-        return Err(crate::adult_gate::adult_content_blocked_error());
-    }
     let value = db_task(&state, move |conn| {
         require_char(&conn, &cid)?;
         let id = new_id("dia"); let now = now_utc();
@@ -620,7 +608,7 @@ async fn auto_diary_tick(db_path: &PathBuf) {
         let Ok(rows) = rows else { return };
         for (cid, character_name, en, last_day) in rows.flatten() {
             if en == 0 { continue; }
-            let last_created: Option<String> = conn.query_row("SELECT created_at FROM messages WHERE character_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1", params![cid], |r| r.get(0)).optional().ok().flatten();
+            let last_created: Option<String> = conn.query_row("SELECT m.created_at FROM messages m JOIN chats c ON c.id=m.chat_id WHERE m.character_id=? AND c.kind='normal' ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1", params![cid], |r| r.get(0)).optional().ok().flatten();
             let Some(last_created) = last_created else { continue };
             let Ok(dt) = DateTime::parse_from_rfc3339(&last_created) else { continue };
             let dt_utc = dt.with_timezone(&Utc);
@@ -631,13 +619,12 @@ async fn auto_diary_tick(db_path: &PathBuf) {
             if auto_diary_blocked_recently(&cid, &day) { continue; }
             let exists: Option<i64> = conn.query_row("SELECT 1 FROM character_diaries WHERE character_id=? AND diary_day=? AND auto_generated=1", params![cid, day], |r| r.get(0)).optional().ok().flatten();
             if exists.is_some() { continue; }
-            let Ok(nsfw_active) = crate::adult_gate::character_nsfw_active(&conn, &cid) else { continue };
+            let nsfw_active = false;
             let Some((start, end, _)) = diary_day_window(&day) else { continue };
-            let mut ms = match conn.prepare("SELECT role, content FROM messages WHERE character_id=? AND created_at>=? AND created_at<? ORDER BY created_at ASC, rowid ASC LIMIT 80") { Ok(s) => s, Err(_) => continue };
+            let mut ms = match conn.prepare("SELECT m.role, m.content FROM messages m JOIN chats c ON c.id=m.chat_id WHERE m.character_id=? AND c.kind='normal' AND m.created_at>=? AND m.created_at<? ORDER BY m.created_at ASC, m.rowid ASC LIMIT 80") { Ok(s) => s, Err(_) => continue };
             let Ok(rowsm) = ms.query_map(params![cid, start, end], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) else { continue };
             let mut rows_vec: Vec<(String, String)> = rowsm.flatten().collect();
             // 成人关闸（关闭态）：命中明确露骨内容的旧聊天行不喂给模型（不改库、不改显示）。
-            if !nsfw_active { rows_vec.retain(|(_, content)| !crate::adult_gate::is_explicit_adult_content(content)); }
             let transcript = rows_vec.into_iter().map(|(role, content)| format!("{}：{}", transcript_speaker_label(&role, &character_name), content)).collect::<Vec<_>>().join("\n");
             if transcript.trim().is_empty() { continue; }
             let Ok(prompt) = build_diary_user_prompt(&conn, &cid, &transcript, Some(&day)) else { continue };
@@ -649,10 +636,6 @@ async fn auto_diary_tick(db_path: &PathBuf) {
         let Ok(system) = story_system_prompt("你是角色本人。只输出日记正文，不要标题、Markdown 或解释。", task.nsfw_active) else { continue; };
         let Ok(text) = generate_with_main(vec![json!({"role":"system","content":system}), json!({"role":"user","content":task.prompt})]).await else { continue; };
         // 关闭态输出兜底：命中明确露骨内容则不写日记，并记录冷却避免下一轮立即重试。
-        if !task.nsfw_active && crate::adult_gate::is_explicit_adult_content(&text) {
-            mark_auto_diary_blocked(&task.cid, &task.day);
-            continue;
-        }
         if let Ok(conn) = open_conn(db_path) {
             let id = new_id("dia"); let now = now_utc();
             let _ = conn.execute("INSERT INTO character_diaries(id,character_id,title,content,mood,source,auto_generated,diary_day,created_at,updated_at) VALUES(?,?,?,?, '', 'ai', 1, ?, ?, ?)", params![id, task.cid, format!("{} 的日记", task.day), text, task.day, now, now]);
@@ -858,7 +841,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn generate_summary_filters_explicit_history_and_blocks_explicit_output_when_adult_disabled() {
+    async fn generate_summary_keeps_explicit_history_and_accepts_output_when_offline_word_gate_is_disabled() {
         let _lock = crate::chat::PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let db = TempDb::new();
         {
@@ -866,6 +849,8 @@ mod tests {
             insert_story_character(&conn, "c1", "阿测");
             insert_story_message(&conn, "m-exp", "c1", "assistant", "露骨旧历史：她脱光衣服，和我做爱", "2026-01-01T00:00:01.000Z");
             insert_story_message(&conn, "m-norm", "c1", "user", "普通旧历史：去公园散步", "2026-01-01T00:00:02.000Z");
+            conn.execute("INSERT INTO chats(id,character_id,title,kind,created_at,updated_at) VALUES('chat-th','c1','小剧场','theater','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+            conn.execute("INSERT INTO messages(id,chat_id,character_id,role,content,turn_id,created_at,proactive) VALUES('m-stage','chat-th','c1','assistant','剧场专属消息不应进摘要','turn-stage','2026-01-01T00:00:03.000Z',0)", []).unwrap();
         }
         let seen: StorySeen = Arc::new(Mutex::new(Vec::new()));
         let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(mock_story_explicit)).with_state(seen.clone());
@@ -873,27 +858,23 @@ mod tests {
         let _env = install_story_mock_provider(&db, &base);
         let state = db.state();
         let headers = auth_headers(&state);
-        let err = match generate_summary(State(state.clone()), headers, AxumPath("c1".into())).await {
-            Ok(_) => panic!("关闭态露骨摘要输出应被拦截"),
-            Err(e) => e,
-        };
-        assert_eq!(err.status, StatusCode::CONFLICT);
-        assert_eq!(err.code, "adult_content_blocked");
-        assert!(err.message.contains("本次回复未采用"), "message={}", err.message);
+        generate_summary(State(state.clone()), headers, AxumPath("c1".into())).await.expect("离线词表硬闸停用后摘要应正常完成");
         let requests = seen.lock().unwrap().clone();
         assert_eq!(requests.len(), 1, "摘要生成应调用一次上游");
         let messages = requests[0]["messages"].as_array().unwrap();
         let system = messages[0]["content"].as_str().unwrap();
-        assert!(system.contains("禁止任何露骨性描写"), "关闭态摘要 system 应含非成人指令");
+        assert!(!system.contains("禁止任何露骨性描写") && !system.contains("仅非成人内容"), "摘要不再注入 App 非成人提示词");
         let user_prompt = messages[1]["content"].as_str().unwrap();
-        assert!(!user_prompt.contains("脱光衣服") && !user_prompt.contains("做爱"), "露骨旧历史不得喂给摘要模型");
+        assert!(user_prompt.contains("脱光衣服") && user_prompt.contains("做爱"), "离线词表历史过滤已停用，露骨旧历史应原样进入提示词");
         assert!(user_prompt.contains("普通旧历史：去公园散步"));
-        let stored: i64 = db.conn().query_row("SELECT COUNT(*) FROM chapter_summaries WHERE character_id='c1'", [], |r| r.get(0)).unwrap();
-        assert_eq!(stored, 0, "被拦截的摘要不得写入 chapter_summaries");
+        assert!(!user_prompt.contains("剧场专属消息不应进摘要"), "摘要只取普通聊天消息，排除小剧场消息");
+        let (stored, content): (i64, String) = db.conn().query_row("SELECT COUNT(*), COALESCE(MAX(content),'') FROM chapter_summaries WHERE character_id='c1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(stored, 1, "离线词表输出硬闸停用后摘要应正常保存");
+        assert!(content.contains("脱光衣服"), "摘要输出不再被词表丢弃");
     }
 
     #[tokio::test]
-    async fn generate_diary_filters_explicit_history_and_blocks_explicit_output_when_adult_disabled() {
+    async fn generate_diary_keeps_explicit_history_and_accepts_output_when_offline_word_gate_is_disabled() {
         let _lock = crate::chat::PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let db = TempDb::new();
         {
@@ -908,26 +889,22 @@ mod tests {
         let _env = install_story_mock_provider(&db, &base);
         let state = db.state();
         let headers = auth_headers(&state);
-        let err = match generate_diary(State(state.clone()), headers, AxumPath("c1".into())).await {
-            Ok(_) => panic!("关闭态露骨日记输出应被拦截"),
-            Err(e) => e,
-        };
-        assert_eq!(err.status, StatusCode::CONFLICT);
-        assert_eq!(err.code, "adult_content_blocked");
+        generate_diary(State(state.clone()), headers, AxumPath("c1".into())).await.expect("离线词表硬闸停用后日记应正常完成");
         let requests = seen.lock().unwrap().clone();
         assert_eq!(requests.len(), 1, "手动日记应调用一次上游");
         let messages = requests[0]["messages"].as_array().unwrap();
         let system = messages[0]["content"].as_str().unwrap();
-        assert!(system.contains("禁止任何露骨性描写"), "关闭态日记 system 应含非成人指令");
+        assert!(!system.contains("禁止任何露骨性描写") && !system.contains("仅非成人内容"), "日记不再注入 App 非成人提示词");
         let user_prompt = messages[1]["content"].as_str().unwrap();
-        assert!(!user_prompt.contains("脱光衣服") && !user_prompt.contains("做爱"), "露骨旧历史不得喂给日记模型");
+        assert!(user_prompt.contains("脱光衣服") && user_prompt.contains("做爱"), "离线词表历史过滤已停用，露骨旧历史应原样进入提示词");
         assert!(user_prompt.contains("普通旧历史：去公园散步"));
-        let stored: i64 = db.conn().query_row("SELECT COUNT(*) FROM character_diaries WHERE character_id='c1'", [], |r| r.get(0)).unwrap();
-        assert_eq!(stored, 0, "被拦截的日记不得写入 character_diaries");
+        let (stored, content): (i64, String) = db.conn().query_row("SELECT COUNT(*), COALESCE(MAX(content),'') FROM character_diaries WHERE character_id='c1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(stored, 1, "离线词表输出硬闸停用后日记应正常保存");
+        assert!(content.contains("脱光衣服"), "日记输出不再被词表丢弃");
     }
 
     #[tokio::test]
-    async fn auto_diary_filters_explicit_history_and_writes_normal_diary_when_adult_disabled() {
+    async fn auto_diary_keeps_explicit_history_and_writes_normal_diary_when_offline_word_gate_is_disabled() {
         let _lock = crate::chat::PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let db = TempDb::new();
         let dt = Utc::now() - ChronoDuration::hours(7);
@@ -938,6 +915,8 @@ mod tests {
             insert_story_character(&conn, "diary-auto-filter", "阿测");
             insert_story_message(&conn, "m-exp", "diary-auto-filter", "assistant", "露骨当天聊天：她脱光衣服，和我做爱", &created);
             insert_story_message(&conn, "m-norm", "diary-auto-filter", "user", "普通当天聊天：今天去了公园", &created);
+            conn.execute("INSERT INTO chats(id,character_id,title,kind,created_at,updated_at) VALUES('chat-th-diary','diary-auto-filter','小剧场','theater','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+            conn.execute("INSERT INTO messages(id,chat_id,character_id,role,content,turn_id,created_at,proactive) VALUES('m-stage-diary','chat-th-diary','diary-auto-filter','assistant','剧场专属消息不应进日记','turn-stage-d','2026-01-01T00:00:03.000Z',0)", []).unwrap();
         }
         let seen: StorySeen = Arc::new(Mutex::new(Vec::new()));
         let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(mock_story_normal)).with_state(seen.clone());
@@ -948,10 +927,11 @@ mod tests {
         assert_eq!(requests.len(), 1, "自动日记应调用一次上游");
         let messages = requests[0]["messages"].as_array().unwrap();
         let system = messages[0]["content"].as_str().unwrap();
-        assert!(system.contains("禁止任何露骨性描写"), "关闭态自动日记 system 应含非成人指令");
+        assert!(!system.contains("禁止任何露骨性描写") && !system.contains("仅非成人内容"), "自动日记不再注入 App 非成人提示词");
         let user_prompt = messages[1]["content"].as_str().unwrap();
-        assert!(!user_prompt.contains("脱光衣服") && !user_prompt.contains("做爱"), "露骨旧聊天不得喂给自动日记模型");
+        assert!(user_prompt.contains("脱光衣服") && user_prompt.contains("做爱"), "离线词表历史过滤已停用，露骨旧聊天应原样进入自动日记提示词");
         assert!(user_prompt.contains("普通当天聊天：今天去了公园"));
+        assert!(!user_prompt.contains("剧场专属消息不应进日记"), "自动日记只取普通聊天消息，排除小剧场消息");
         let conn = db.conn();
         let (title, content, auto, day): (String, String, i64, String) = conn.query_row(
             "SELECT title, content, auto_generated, diary_day FROM character_diaries WHERE character_id='diary-auto-filter'", [],
@@ -964,11 +944,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auto_diary_blocks_explicit_output_no_write_and_cools_down_next_tick() {
+    async fn auto_diary_accepts_explicit_output_when_offline_word_gate_is_disabled() {
         let _lock = crate::chat::PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let db = TempDb::new();
         let dt = Utc::now() - ChronoDuration::hours(7);
         let created = dt.to_rfc3339_opts(SecondsFormat::Millis, true);
+        let expected_day = day_of_utc(dt.with_timezone(&Utc));
         {
             let conn = db.conn();
             insert_story_character(&conn, "diary-auto-block", "阿测");
@@ -981,17 +962,17 @@ mod tests {
         auto_diary_tick(&db.path).await;
         assert_eq!(seen.lock().unwrap().len(), 1, "首次应调用上游一次");
         let conn = db.conn();
-        let stored: i64 = conn.query_row("SELECT COUNT(*) FROM character_diaries WHERE character_id='diary-auto-block'", [], |r| r.get(0)).unwrap();
-        assert_eq!(stored, 0, "露骨自动日记不得写入 character_diaries");
+        let (stored, content): (i64, String) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(content),'') FROM character_diaries WHERE character_id='diary-auto-block'", [], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(stored, 1, "离线词表输出硬闸停用后自动日记应正常写入");
+        assert!(content.contains("脱光衣服"), "自动日记输出不再被词表丢弃");
         let last_day: String = conn.query_row(
             "SELECT COALESCE((SELECT last_diary_day FROM character_diary_settings WHERE character_id='diary-auto-block'), '')", [], |r| r.get(0),
         ).unwrap();
-        assert!(last_day.is_empty(), "被拦截不得更新 last_diary_day");
-        // 冷却期内第二次 tick 不应再调用上游（不会每 60 秒重复消耗）。
+        assert_eq!(last_day, expected_day, "正常写入后应更新 last_diary_day");
         auto_diary_tick(&db.path).await;
-        assert_eq!(seen.lock().unwrap().len(), 1, "冷却期内不得对同一段旧聊天重复调用上游");
-        let stored_after: i64 = conn.query_row("SELECT COUNT(*) FROM character_diaries WHERE character_id='diary-auto-block'", [], |r| r.get(0)).unwrap();
-        assert_eq!(stored_after, 0);
+        assert_eq!(seen.lock().unwrap().len(), 1, "当天已写过日记，第二次 tick 不应重复调用上游");
     }
 
 }

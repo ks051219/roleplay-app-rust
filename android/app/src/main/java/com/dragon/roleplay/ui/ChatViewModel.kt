@@ -1208,7 +1208,7 @@ class ChatViewModel(
  */
 internal object ChatWindowPolicy {
     const val OLD_WINDOW_HINT = "较早消息窗口只读，请点上方「查看最新」继续聊天"
-    const val STAGE_ENDED_HINT = "该舞台已结束，仅可查看历史消息"
+    const val STAGE_ENDED_HINT = "该小剧场已结束，仅可查看历史消息"
 
     /** 只读判定：around 旧消息窗口与已结束舞台都只读。 */
     fun isReadOnly(oldWindow: Boolean, stageEnded: Boolean = false): Boolean =

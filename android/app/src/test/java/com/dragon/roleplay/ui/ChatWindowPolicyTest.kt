@@ -73,7 +73,7 @@ class ChatWindowPolicyTest {
 
     @Test
     fun stageEnded_hintTakesPriorityOverOldWindowHint() {
-        assertTrue(ChatWindowPolicy.STAGE_ENDED_HINT.contains("已结束"))
+        assertTrue(ChatWindowPolicy.STAGE_ENDED_HINT.contains("小剧场已结束"))
         assertTrue(ChatWindowPolicy.STAGE_ENDED_HINT.contains("仅可查看"))
         assertEquals(ChatWindowPolicy.STAGE_ENDED_HINT,
             ChatWindowPolicy.readOnlyHint(oldWindow = false, stageEnded = true))

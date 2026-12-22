@@ -110,9 +110,10 @@ fn settings_json(conn: &Connection) -> Value {
             env_bool("NSFW_GLOBAL_ENABLED", false)),
         "nsfw_jailbreak_mode": mode,
         "budget_l0": budget,
+        // 脏话档位/词库字段保留给旧客户端读取与兼容，不再参与提示词注入。
         "nsfw_profanity_level": level("nsfw_profanity_level", "off", &["off","light","medium","heavy"]),
-        "nsfw_sex_description": level("nsfw_sex_description", "standard", &["subtle","standard","explicit","detailed"]),
-        "nsfw_objectification_level": level("nsfw_objectification_level", "off", &["off","light","medium","heavy"]),
+        "nsfw_sex_description": crate::prompt::normalize_sex_description(app_setting(conn, "nsfw_sex_description").as_deref()).to_string(),
+        "nsfw_objectification_level": crate::prompt::normalize_objectification_level(app_setting(conn, "nsfw_objectification_level").as_deref()).to_string(),
         "nsfw_profanity_words": normalize_lexicon(&app_setting(conn, "nsfw_profanity_words").unwrap_or_default()),
         "nsfw_objectification_words": normalize_lexicon(&app_setting(conn, "nsfw_objectification_words").unwrap_or_default()),
         "auto_intimate_enabled": parse_bool(app_setting(conn, "auto_intimate_enabled").as_deref(), true),
@@ -155,8 +156,8 @@ pub async fn patch_settings(
                     if value.as_bool().unwrap_or(false) { "1" } else { "0" }.to_string()
                 }
                 "nsfw_jailbreak_mode" => {
-                    let s = value.as_str().ok_or_else(|| ApiError::validation("Invalid nsfw_jailbreak_mode"))?;
-                    if !["off","standard","strong"].contains(&s) { return Err(ApiError::validation("Invalid nsfw_jailbreak_mode")); }
+                    let s = value.as_str().ok_or_else(|| ApiError::validation("无效的表达强度"))?;
+                    if !["off","standard","strong"].contains(&s) { return Err(ApiError::validation("无效的表达强度")); }
                     s.to_string()
                 }
                 "budget_l0" => {
@@ -164,19 +165,25 @@ pub async fn patch_settings(
                     if !(1..=8000).contains(&n) { return Err(ApiError::validation("Invalid budget_l0")); }
                     n.to_string()
                 }
-                "nsfw_profanity_level" | "nsfw_objectification_level" => {
+                "nsfw_profanity_level" => {
+                    // 已取消但保留旧字段兼容旧客户端：接受旧三档写入，不再影响提示词。
                     let s = value.as_str().ok_or_else(|| ApiError::validation("Invalid setting"))?;
                     if !["off","light","medium","heavy"].contains(&s) { return Err(ApiError::validation("Invalid setting")); }
                     s.to_string()
                 }
+                "nsfw_objectification_level" => {
+                    let s = value.as_str().ok_or_else(|| ApiError::validation("Invalid setting"))?;
+                    if !["off","light","card"].contains(&s) { return Err(ApiError::validation("Invalid setting")); }
+                    s.to_string()
+                }
                 "adult_training_label" => {
-                    let s = value.as_str().ok_or_else(|| ApiError::validation("Invalid adult_training_label"))?;
-                    if !["默契","驯服","臣服"].contains(&s) { return Err(ApiError::validation("Invalid adult_training_label")); }
+                    let s = value.as_str().ok_or_else(|| ApiError::validation("无效的第二轴称呼"))?;
+                    if !["默契","驯服","臣服"].contains(&s) { return Err(ApiError::validation("无效的第二轴称呼")); }
                     s.to_string()
                 }
                 "nsfw_sex_description" => {
                     let s = value.as_str().ok_or_else(|| ApiError::validation("Invalid setting"))?;
-                    if !["subtle","standard","explicit","detailed"].contains(&s) { return Err(ApiError::validation("Invalid setting")); }
+                    if !["subtle","standard","card"].contains(&s) { return Err(ApiError::validation("Invalid setting")); }
                     s.to_string()
                 }
                 "nsfw_profanity_words" | "nsfw_objectification_words" => {
@@ -1685,4 +1692,53 @@ mod tests {
         ).unwrap();
         assert_eq!(stored, legacy, "GET 只按统一规则整理返回，不改写数据库旧值");
     }
+
+    #[tokio::test]
+    async fn settings_levels_support_new_values_map_legacy_and_reject_old_patch() {
+        let db = TempDb::new();
+        let state = db.state();
+        let headers = auth_headers(&state);
+        // 默认值：亲密程度 standard、物化程度 off、脏话 off。
+        let Json(defaults) = get_settings(State(state.clone()), headers.clone()).await.unwrap();
+        assert_eq!(defaults["nsfw_sex_description"].as_str(), Some("standard"));
+        assert_eq!(defaults["nsfw_objectification_level"].as_str(), Some("off"));
+        assert_eq!(defaults["nsfw_profanity_level"].as_str(), Some("off"));
+
+        // 旧库已保存的 explicit/detailed、medium/heavy 读取映射为 card，不重写数据库。
+        {
+            let conn = db.conn();
+            for (sex, obj) in [("explicit", "medium"), ("detailed", "heavy")] {
+                conn.execute("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES('nsfw_sex_description',?,'2026-01-01T00:00:00.000Z')", rusqlite::params![sex]).unwrap();
+                conn.execute("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES('nsfw_objectification_level',?,'2026-01-01T00:00:00.000Z')", rusqlite::params![obj]).unwrap();
+                let Json(got) = get_settings(State(state.clone()), headers.clone()).await.unwrap();
+                assert_eq!(got["nsfw_sex_description"].as_str(), Some("card"), "旧亲密值 {sex} 应映射为 card");
+                assert_eq!(got["nsfw_objectification_level"].as_str(), Some("card"), "旧物化值 {obj} 应映射为 card");
+            }
+            let stored_obj: String = conn.query_row("SELECT value FROM app_settings WHERE key='nsfw_objectification_level'", [], |r| r.get(0)).unwrap();
+            assert_eq!(stored_obj, "heavy", "GET 只做兼容映射，不重写数据库旧值");
+        }
+
+        // patch 只接受新三值。
+        for sex in ["subtle", "standard", "card"] {
+            let Json(v) = patch_settings(State(state.clone()), headers.clone(), Json(json!({"nsfw_sex_description": sex}))).await.unwrap();
+            assert_eq!(v["nsfw_sex_description"].as_str(), Some(sex));
+        }
+        for sex in ["explicit", "detailed", "bad"] {
+            let err = patch_settings(State(state.clone()), headers.clone(), Json(json!({"nsfw_sex_description": sex}))).await.unwrap_err();
+            assert_eq!(err.code, "validation_error", "旧/非法亲密值 {sex} patch 应被拒绝");
+        }
+        for obj in ["off", "light", "card"] {
+            let Json(v) = patch_settings(State(state.clone()), headers.clone(), Json(json!({"nsfw_objectification_level": obj}))).await.unwrap();
+            assert_eq!(v["nsfw_objectification_level"].as_str(), Some(obj));
+        }
+        for obj in ["medium", "heavy", "bad"] {
+            let err = patch_settings(State(state.clone()), headers.clone(), Json(json!({"nsfw_objectification_level": obj}))).await.unwrap_err();
+            assert_eq!(err.code, "validation_error", "旧/非法物化值 {obj} patch 应被拒绝");
+        }
+        // 旧脏话字段仍接受旧客户端写入，仅兼容保存，不报错。
+        let Json(legacy) = patch_settings(State(state.clone()), headers.clone(), Json(json!({"nsfw_profanity_level": "heavy", "nsfw_profanity_words": "词一;词二"}))).await.unwrap();
+        assert_eq!(legacy["nsfw_profanity_level"].as_str(), Some("heavy"));
+        assert_eq!(legacy["nsfw_profanity_words"].as_str(), Some("词一；词二"));
+    }
+
 }

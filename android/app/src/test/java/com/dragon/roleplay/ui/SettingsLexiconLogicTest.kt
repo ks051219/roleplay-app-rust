@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.data.normalizeObjectificationLevel
+import com.dragon.roleplay.data.normalizeSexDescription
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -8,12 +10,6 @@ import org.junit.Test
  * 只验证字段映射和“以服务器整理结果为准”的决策，不依赖 org.json、Compose 或 Android 设备。
  */
 class SettingsLexiconLogicTest {
-
-    @Test
-    fun lexiconApiKey_mapsProfanityAndObjectificationTargets() {
-        assertEquals("nsfw_profanity_words", lexiconApiKey("profanity"))
-        assertEquals("nsfw_objectification_words", lexiconApiKey("objectification"))
-    }
 
     @Test
     fun resolvedLexiconAfterSave_prefersServerNormalizedPatchValue() {
@@ -51,4 +47,22 @@ class SettingsLexiconLogicTest {
         )
         assertEquals("词一;词二", shown)
     }
+
+    @Test
+    fun newLevelsMapLegacyValuesToCardAndKeepDefaults() {
+        assertEquals("standard", normalizeSexDescription(null))
+        assertEquals("standard", normalizeSexDescription(""))
+        assertEquals("subtle", normalizeSexDescription("subtle"))
+        assertEquals("standard", normalizeSexDescription("standard"))
+        assertEquals("card", normalizeSexDescription("card"))
+        assertEquals("card", normalizeSexDescription("explicit"))
+        assertEquals("card", normalizeSexDescription("detailed"))
+        assertEquals("off", normalizeObjectificationLevel(null))
+        assertEquals("off", normalizeObjectificationLevel(""))
+        assertEquals("light", normalizeObjectificationLevel("light"))
+        assertEquals("card", normalizeObjectificationLevel("card"))
+        assertEquals("card", normalizeObjectificationLevel("medium"))
+        assertEquals("card", normalizeObjectificationLevel("heavy"))
+    }
+
 }

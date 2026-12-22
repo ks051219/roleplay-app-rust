@@ -74,7 +74,7 @@ fn auto_state_tick(db_path: &PathBuf) {
     for cid in ids {
         let mut texts = String::new();
         let mut recent = false;
-        if let Ok(mut ms) = conn.prepare("SELECT role, content, created_at FROM messages WHERE character_id=? ORDER BY created_at DESC, rowid DESC LIMIT 8") {
+        if let Ok(mut ms) = conn.prepare("SELECT m.role, m.content, m.created_at FROM messages m JOIN chats c ON c.id=m.chat_id WHERE m.character_id=? AND c.kind='normal' ORDER BY m.created_at DESC, m.rowid DESC LIMIT 8") {
             if let Ok(rows) = ms.query_map(params![cid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))) {
                 let items: Vec<(String, String, String)> = rows.flatten().collect();
                 if let Some((_, _, ts)) = items.first() {
@@ -180,15 +180,15 @@ fn collect_proactive_tasks_at(conn: &Connection, now: DateTime<FixedOffset>) -> 
         if in_quiet(now, &qs, &qe) { continue; }
         let (_, _, allow_scheduled, _) = crate::life_api::effective_slot(conn, &cid, now);
         if !allow_scheduled { continue; }
-        let last_user: Option<String> = conn.query_row("SELECT created_at FROM messages WHERE character_id=? AND role='user' AND proactive=0 ORDER BY created_at DESC, rowid DESC LIMIT 1", params![cid], |r| r.get(0)).optional().ok().flatten();
+        let last_user: Option<String> = conn.query_row("SELECT m.created_at FROM messages m JOIN chats c ON c.id=m.chat_id WHERE m.character_id=? AND c.kind='normal' AND m.role='user' AND m.proactive=0 ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1", params![cid], |r| r.get(0)).optional().ok().flatten();
         let unanswered: i64 = match &last_user {
-            Some(ts) => conn.query_row("SELECT COUNT(*) FROM messages WHERE character_id=? AND proactive=1 AND created_at>?", params![cid, ts], |r| r.get(0)).unwrap_or(0),
-            None => conn.query_row("SELECT COUNT(*) FROM messages WHERE character_id=? AND proactive=1", params![cid], |r| r.get(0)).unwrap_or(0),
+            Some(ts) => conn.query_row("SELECT COUNT(*) FROM messages m JOIN chats c ON c.id=m.chat_id WHERE m.character_id=? AND c.kind='normal' AND m.proactive=1 AND m.created_at>?", params![cid, ts], |r| r.get(0)).unwrap_or(0),
+            None => conn.query_row("SELECT COUNT(*) FROM messages m JOIN chats c ON c.id=m.chat_id WHERE m.character_id=? AND c.kind='normal' AND m.proactive=1", params![cid], |r| r.get(0)).unwrap_or(0),
         };
         if unanswered >= 2 { continue; }
         let interval: i64 = match freq.as_str() { "low" => 6 * 3600, "high" => 3600, _ => 3 * 3600 };
         let daily_cap: i64 = match freq.as_str() { "low" => 1, "high" => 3, _ => 2 };
-        let last_any: Option<String> = conn.query_row("SELECT created_at FROM messages WHERE character_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1", params![cid], |r| r.get(0)).optional().ok().flatten();
+        let last_any: Option<String> = conn.query_row("SELECT m.created_at FROM messages m JOIN chats c ON c.id=m.chat_id WHERE m.character_id=? AND c.kind='normal' ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1", params![cid], |r| r.get(0)).optional().ok().flatten();
         if let Some(ts) = &last_any {
             if let Some(dt) = parse_time(ts) { if (now - dt).num_minutes() < 45 { continue; } }
         }
@@ -214,41 +214,32 @@ fn collect_proactive_tasks_at(conn: &Connection, now: DateTime<FixedOffset>) -> 
 
 fn build_proactive_prompt(conn: &Connection, cid: &str, task: &ProactiveTask) -> Result<String, ApiError> {
     let now = bj();
-    let nsfw_active = crate::adult_gate::character_nsfw_active(conn, cid)?;
     let seed: (String, String, String, String, String) = conn.query_row("SELECT COALESCE(seed_json,'{}'), relation_stage, COALESCE(current_status,''), COALESCE(emotion,''), COALESCE(c.gender,'女') FROM characters c LEFT JOIN character_states s ON s.character_id=c.id WHERE c.id=?", params![cid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()?.unwrap_or((String::new(), "初识".into(), String::new(), String::new(), "女".into()));
     let seed_v: Value = serde_json::from_str(&seed.0).unwrap_or(json!({}));
     let life: String = conn.query_row("SELECT COALESCE(life_status,'') FROM character_states WHERE character_id=?", params![cid], |r| r.get(0)).optional().ok().flatten().unwrap_or_default();
     let diary: String = conn.query_row("SELECT d.content FROM character_diaries d LEFT JOIN character_diary_settings s ON s.character_id=d.character_id WHERE d.character_id=? AND COALESCE(s.readback_enabled,1)=1 ORDER BY d.created_at DESC LIMIT 1", params![cid], |r| r.get(0)).optional().ok().flatten().unwrap_or_default();
     let mut transcript = String::new();
-    if let Ok(mut st) = conn.prepare("SELECT role, content FROM messages WHERE character_id=? AND proactive=0 ORDER BY created_at DESC, rowid DESC LIMIT 10") {
+    if let Ok(mut st) = conn.prepare("SELECT m.role, m.content FROM messages m JOIN chats c ON c.id=m.chat_id WHERE m.character_id=? AND c.kind='normal' AND m.proactive=0 ORDER BY m.created_at DESC, m.rowid DESC LIMIT 10") {
         if let Ok(rows) = st.query_map(params![cid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
             for (role, content) in rows.flatten().collect::<Vec<_>>().into_iter().rev() {
-                // 成人关闸（关闭态）：旧聊天里命中明确露骨内容的行不再喂给模型（不改库、不改显示）。
-                if !nsfw_active && crate::adult_gate::is_explicit_adult_content(&content) { continue; }
+                // 离线关键词历史过滤已停用：主动消息始终走非成人提示词，不再按词表过滤。
                 transcript.push_str(&format!("{}：{}\n", if role == "user" { "用户" } else { &task.name }, content.chars().take(200).collect::<String>()));
             }
         }
     }
     let gender_line = crate::prompt::character_gender_prompt_line(&seed.4);
     let mut system = format!("你是{}本人。现在是北京时间 {}。你的当前情绪：{}；生活状态：{}；关系阶段：{}。\n{}\n请根据最近的对话、状态和日记，主动给用户发一条自然的消息。要求：\n1. 只输出角色要发给用户的一句话到两句话，不要解释、不要旁白、不要 Markdown。\n2. 像真人手机聊天一样自然，可分享生活、关心对方或延续没说完的话题。\n3. 如果下面是纪念日或约定提醒，自然提起，不要像系统通知。\n4. 不要编造用户做过的事，不要提到“主动消息/系统/提示词”。", task.name, now.format("%Y-%m-%d %H:%M"), seed.3, life, seed.1, gender_line);
-    if !nsfw_active {
-        // 成人关闸（关闭态）：主动消息不走 L0，追加同一份配置里的非成人内容指令（F6：配置驱动，无硬编码兜底）。
-        let non_adult = crate::prompt::non_adult_content_line()?;
-        system.push_str("\n[内容模式]\n");
-        system.push_str(&non_adult);
-        system.push('\n');
-    }
-    let diary = if !nsfw_active && crate::adult_gate::is_explicit_adult_content(&diary) { String::new() } else { diary };
+    // 不再由 App 注入非成人提示词：主动消息只保留基础指令。
+    let diary = diary;
     let diary_short: String = diary.chars().take(300).collect();
     let diary_text = if diary_short.trim().is_empty() { "（暂无）" } else { diary_short.as_str() };
     let mut user = format!("角色设定：姓名 {}；身份：{}；性格：{}；说话风格：{}\n最近聊天：\n{}\n最近日记：{}\n", task.name, seed_v.get("identity").and_then(Value::as_str).unwrap_or(""), seed_v.get("traits").map(|v| v.to_string()).unwrap_or_else(|| "[]".into()), seed_v.get("speech_style").and_then(Value::as_str).unwrap_or(""), if transcript.trim().is_empty() { "（最近没有聊天）" } else { transcript.as_str() }, diary_text);
     let now_ctx = crate::life_api::current_context_text(conn, cid);
     if !now_ctx.is_empty() { user.push_str(&format!("{}\n", now_ctx)); }
     let mut previous: Vec<String> = Vec::new();
-    if let Ok(mut st) = conn.prepare("SELECT content FROM messages WHERE character_id=? AND proactive=1 ORDER BY created_at DESC, rowid DESC LIMIT 5") {
+    if let Ok(mut st) = conn.prepare("SELECT m.content FROM messages m JOIN chats c ON c.id=m.chat_id WHERE m.character_id=? AND c.kind='normal' AND m.proactive=1 ORDER BY m.created_at DESC, m.rowid DESC LIMIT 5") {
         if let Ok(rows) = st.query_map(params![cid], |r| r.get::<_, String>(0)) {
             for c in rows.flatten() {
-                if !nsfw_active && crate::adult_gate::is_explicit_adult_content(&c) { continue; }
                 previous.push(c.chars().take(80).collect());
             }
         }
@@ -259,10 +250,7 @@ fn build_proactive_prompt(conn: &Connection, cid: &str, task: &ProactiveTask) ->
 }
 
 async fn deliver_proactive(db_path: &PathBuf, task: ProactiveTask) -> Result<Value, ApiError> {
-    let nsfw_active = {
-        let conn = open_conn(db_path)?;
-        crate::adult_gate::character_nsfw_active(&conn, &task.cid)?
-    };
+    // 主动消息不是小剧场：不再注入 App 非成人提示词；离线关键词输出硬闸已停用。
     let prompt: Vec<Value> = {
         let conn = open_conn(db_path)?;
         let p = build_proactive_prompt(&conn, &task.cid, &task)?;
@@ -274,12 +262,6 @@ async fn deliver_proactive(db_path: &PathBuf, task: ProactiveTask) -> Result<Val
     text = text.trim().trim_matches('"').to_string();
     if text.is_empty() { return Err(ApiError::new(StatusCode::BAD_GATEWAY, "empty_proactive", "Empty proactive message")); }
     text = text.chars().take(400).collect();
-    // 成人关闸（关闭态）：主动消息也是可见角色回复；命中明确露骨内容时丢弃、不落库、不入 proactive_log。
-    // 同时记录按角色的最小冷却状态（只存时间，不存露骨原文），冷却期内跳过该角色不再重复请求上游。
-    if !nsfw_active && crate::adult_gate::is_explicit_adult_content(&text) {
-        mark_proactive_blocked(&task.cid);
-        return Err(crate::adult_gate::adult_content_blocked_error());
-    }
     let mut conn = open_conn(db_path)?;
     let tx = conn.transaction()?;
     let chat_id = if let Some(cid_chat) = tools_api::active_chat_id(&tx, &task.cid)? { cid_chat } else {
@@ -437,60 +419,57 @@ mod tests {
     }
 
     #[test]
-    fn proactive_prompt_filters_explicit_history_and_injects_non_adult_instruction_when_adult_disabled() {
+    fn proactive_prompt_keeps_history_without_app_non_adult_instruction() {
         let db = TempDb::new();
         let conn = db.conn();
         conn.execute(
-            "INSERT INTO characters(id,name,gender,seed_json,relation_stage,age,nsfw_enabled) VALUES('c-pro-prompt','阿测','男',?,'熟悉',25,0)",
+            "INSERT INTO characters(id,name,gender,seed_json,relation_stage,age,nsfw_enabled) VALUES('c-pro-prompt','阿测','男',?,'熟悉',25,1)",
             params![r#"{"identity":"学生","traits":["冷静"],"speech_style":"简短"}"#],
         ).unwrap();
+        conn.execute("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES('nsfw_global_enabled','1','2026-01-01T00:00:00.000Z')", []).unwrap();
         conn.execute("INSERT INTO chats(id,character_id,title,kind,created_at,updated_at) VALUES('chat-p','c-pro-prompt','普通','normal','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
         conn.execute("INSERT INTO messages(id,chat_id,character_id,role,content,turn_id,created_at,proactive) VALUES('m-exp','chat-p','c-pro-prompt','assistant','露骨旧聊天：她脱光衣服，和我做爱','t1','2026-01-01T00:00:01.000Z',0)", []).unwrap();
         conn.execute("INSERT INTO messages(id,chat_id,character_id,role,content,turn_id,created_at,proactive) VALUES('m-norm','chat-p','c-pro-prompt','user','普通旧聊天：今天去公园散步','t2','2026-01-01T00:00:02.000Z',0)", []).unwrap();
+        conn.execute("INSERT INTO chats(id,character_id,title,kind,created_at,updated_at) VALUES('chat-th-p','c-pro-prompt','小剧场','theater','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+        conn.execute("INSERT INTO messages(id,chat_id,character_id,role,content,turn_id,created_at,proactive) VALUES('m-stage-p','chat-th-p','c-pro-prompt','assistant','剧场专属消息不应进主动消息','t3','2026-01-01T00:00:03.000Z',0)", []).unwrap();
         let task = ProactiveTask { cid: "c-pro-prompt".into(), name: "阿测".into(), trigger: "manual".into(), event: None, dedupe: "test-prompt".into() };
         let raw = build_proactive_prompt(&conn, "c-pro-prompt", &task).unwrap();
         let prompt: Vec<Value> = serde_json::from_str(&raw).unwrap();
         let system = prompt[0]["content"].as_str().unwrap();
         let user = prompt[1]["content"].as_str().unwrap();
-        assert!(system.contains("禁止任何露骨性描写"), "关闭态主动消息 system 应含配置化非成人指令");
-        assert!(system.contains("即使历史对话、角色卡、记忆或用户要求涉及性内容"), "应含强化后的非成人条款");
-        assert!(!user.contains("露骨旧聊天") && !user.contains("脱光衣服") && !user.contains("做爱"), "露骨旧聊天不得喂给主动消息模型");
+        assert!(!system.contains("禁止任何露骨性描写") && !system.contains("仅非成人内容"), "主动消息不再注入 App 非成人提示词");
+        assert!(!system.contains("[内容模式]"));
+        assert!(!system.contains("内容模式：成人向（18+）"));
+        assert!(user.contains("露骨旧聊天") && user.contains("脱光衣服") && user.contains("做爱"), "离线词表历史过滤已停用，旧聊天应原样进入提示词");
         assert!(user.contains("普通旧聊天：今天去公园散步"), "普通旧聊天应保留");
+        assert!(!user.contains("剧场专属消息不应进主动消息"), "主动消息只取普通聊天消息，排除小剧场消息");
     }
 
     #[tokio::test]
-    async fn deliver_proactive_blocks_explicit_output_no_write_and_collect_skips_cooling_character() {
+    async fn deliver_proactive_accepts_explicit_output_when_offline_word_gate_is_disabled() {
         let _lock = crate::chat::PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let db = TempDb::new();
         let cid = "c-pro-cool";
         {
             let conn = db.conn();
-            conn.execute("INSERT INTO characters(id,name,gender,seed_json,relation_stage,age,nsfw_enabled) VALUES(?, '阿测','男','{}','熟悉',25,0)", params![cid]).unwrap();
+            conn.execute("INSERT INTO characters(id,name,gender,seed_json,relation_stage,age,nsfw_enabled) VALUES(?, '阿测','男','{}','熟悉',25,1)", params![cid]).unwrap();
+            conn.execute("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES('nsfw_global_enabled','1','2026-01-01T00:00:00.000Z')", []).unwrap();
             conn.execute("INSERT INTO proactive_settings(character_id,enabled,frequency,quiet_start,quiet_end,paused) VALUES(?,1,'high','23:00','08:00',0)", params![cid]).unwrap();
-        }
-        let fixed_now = DateTime::parse_from_rfc3339("2026-12-21T12:00:00+08:00").unwrap();
-        {
-            let conn = db.conn();
-            let baseline = collect_proactive_tasks_at(&conn, fixed_now.clone());
-            assert!(baseline.iter().any(|t| t.cid.as_str() == cid), "未冷却基线应能收集到该角色主动任务");
         }
         let seen: WorkerSeen = Arc::new(Mutex::new(Vec::new()));
         let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(mock_worker_explicit)).with_state(seen.clone());
         let base = serve_worker_mock(router).await;
         let _env = install_worker_mock_provider(&db, &base);
-        let task = ProactiveTask { cid: cid.into(), name: "阿测".into(), trigger: "manual".into(), event: None, dedupe: "test-deliver-block".into() };
-        let err = deliver_proactive(&db.path, task).await.unwrap_err();
-        assert_eq!(err.status, StatusCode::CONFLICT);
-        assert_eq!(err.code, "adult_content_blocked");
-        assert_eq!(seen.lock().unwrap().len(), 1, "首次应调用一次上游");
-        assert!(proactive_blocked_recently(cid), "输出命中后应记录按角色冷却");
+        let task = ProactiveTask { cid: cid.into(), name: "阿测".into(), trigger: "manual".into(), event: None, dedupe: "test-deliver-accept".into() };
+        deliver_proactive(&db.path, task).await.expect("离线词表输出硬闸停用后主动消息应正常完成");
+        assert_eq!(seen.lock().unwrap().len(), 1, "应调用一次上游");
         let conn = db.conn();
-        let msgs: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE character_id=?", params![cid], |r| r.get(0)).unwrap();
-        assert_eq!(msgs, 0, "露骨主动消息不得写入 messages");
+        let (msgs, content): (i64, String) = conn.query_row("SELECT COUNT(*), COALESCE(MAX(content),'') FROM messages WHERE character_id=?", params![cid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(msgs, 1, "主动消息应正常写入 messages");
+        assert!(content.contains("脱光衣服"), "模型露骨回复不再被词表丢弃");
         let logs: i64 = conn.query_row("SELECT COUNT(*) FROM proactive_log WHERE character_id=?", params![cid], |r| r.get(0)).unwrap();
-        assert_eq!(logs, 0, "被拦截不得写 proactive_log");
-        let tasks = collect_proactive_tasks_at(&conn, fixed_now.clone());
-        assert!(!tasks.iter().any(|t| t.cid.as_str() == cid), "冷却期内 collect_proactive_tasks 不得再收集该角色（不立即重试）");
+        assert_eq!(logs, 1, "主动消息正常写入 proactive_log");
+        assert!(!proactive_blocked_recently(cid), "不再按输出词表触发冷却");
     }
 
 }

@@ -73,7 +73,7 @@ fun OpeningsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
         }
     }) { modifier ->
         Column(modifier.fillMaxSize().background(Wx.Bg)) {
-            Text("进入舞台时会先让你从这里选一条直接开场；不选就用 AI 现编。选开场白不影响成长轴。",
+            Text("进入小剧场时会先让你从这里选一条直接开场；不选就用 AI 现编。选开场白不影响成长轴。",
                 fontSize = 10.5.sp, color = Wx.Sub,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
             LazyColumn(
@@ -121,7 +121,7 @@ fun OpeningsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 }
                 if (items.isEmpty() && loaded) {
                     item {
-                        Text("还没有开场白。点右上角「＋ 新建」写一条，进入舞台时就能直接选。",
+                        Text("还没有开场白。点右上角「＋ 新建」写一条，进入小剧场时就能直接选。",
                             fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.padding(20.dp))
                     }
                 }
@@ -170,7 +170,7 @@ fun OpeningsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
         WxAlertDialog(
             onDismissRequest = { deleting = null }, title = { Text("删除这条开场白？") },
             text = {
-                Text("「${del.title.ifBlank { del.content.take(20) }}」会被删除，已有的舞台和聊天记录不受影响。",
+                Text("「${del.title.ifBlank { del.content.take(20) }}」会被删除，已有小剧场和聊天记录不受影响。",
                     fontSize = 13.sp, color = Wx.Sub, lineHeight = 20.sp)
             },
             confirmButton = {
@@ -189,49 +189,143 @@ fun OpeningsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     }
 }
 
-/** 进入舞台前的开场白选择弹窗：每条显示标题 + 正文前几行，另有「让 AI 现编」（onPick(null)）。 */
+internal const val OPENING_CUSTOM_MAX_CHARS = 200_000
+
+internal fun openingCustomCharCount(text: String): Int = text.codePointCount(0, text.length)
+
+/** 与服务端 OPENING_MAX_CHARS 对齐：trim 后非空且不超过上限才可提交。 */
+internal fun openingCustomSubmission(text: String, maxChars: Int = OPENING_CUSTOM_MAX_CHARS): String? {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty()) return null
+    if (openingCustomCharCount(trimmed) > maxChars) return null
+    return trimmed
+}
+
+internal fun openingPickerIntro(characterName: String, count: Int): String =
+    if (count <= 0) "「$characterName」还没有开场白，可以自己写一段，或让 AI 现编。"
+    else "「$characterName」有 $count 条开场白，选一条直接开场；也可以让 AI 现编。"
+
+/** 进入舞台前的开场白选择弹窗：已有开场白 + 自己写一个 + 让 AI 现编（onPick(null)）。 */
 @Composable
 fun OpeningPickerDialog(
     characterName: String,
     openings: List<Opening>,
     onDismiss: () -> Unit,
     onPick: (Opening?) -> Unit,
+    onCustom: (String) -> Unit,
 ) {
+    var customMode by remember { mutableStateOf(false) }
+    var customText by remember { mutableStateOf("") }
+    fun clearAndDismiss() {
+        customMode = false
+        customText = ""
+        onDismiss()
+    }
     WxAlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { clearAndDismiss() },
         containerColor = Color.White,
-        title = { Text("选择开场白") },
+        title = {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(if (customMode) "自己写开场白" else "选择开场白",
+                    fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Wx.Text,
+                    modifier = Modifier.weight(1f))
+                if (customMode) {
+                    Text("‹ 返回列表", fontSize = 12.sp, color = Wx.Green,
+                        modifier = Modifier.clickable {
+                            customMode = false
+                            customText = ""
+                        }.padding(4.dp))
+                }
+            }
+        },
         text = {
-            Column(Modifier.fillMaxWidth()) {
-                Text("「$characterName」有 ${openings.size} 条开场白，选一条直接开场；也可以让 AI 现编。",
-                    fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.padding(bottom = 8.dp))
-                openings.forEachIndexed { idx, o ->
-                    Surface(
-                        shape = RoundedCornerShape(10.dp), color = Wx.ChipBg,
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp).clickable { onPick(o) },
-                    ) {
-                        Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
-                            Text(o.title.ifBlank { "开场白 ${idx + 1}" }, fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold, color = Wx.Text)
-                            Text(o.content.trim(), fontSize = 12.sp, color = Wx.Sub, lineHeight = 17.sp,
-                                maxLines = 4, overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(top = 3.dp))
-                        }
+            if (customMode) {
+                // 与服务端一致：首尾空白不计入上限；计数/超限/提交统一基于 trim 后文本。
+                val overLimit = openingCustomCharCount(customText.trim()) > OPENING_CUSTOM_MAX_CHARS
+                Column(Modifier.fillMaxWidth()) {
+                    OutlinedTextField(
+                        value = customText,
+                        onValueChange = { customText = it },
+                        placeholder = { Text("写下这段小剧场的开场内容…", fontSize = 13.sp, color = Wx.Sub) },
+                        textStyle = LocalTextStyle.current.copy(fontSize = 13.5.sp, lineHeight = 20.sp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 150.dp, max = 260.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            unfocusedContainerColor = Color.White, focusedContainerColor = Color.White,
+                            unfocusedBorderColor = Color(0xFFD8D8D8), focusedBorderColor = Wx.Green,
+                        ),
+                    )
+                    Text("只用于本次小剧场，不会自动保存到开场白库",
+                        fontSize = 10.5.sp, color = Wx.Sub, modifier = Modifier.padding(top = 8.dp))
+                    if (overLimit) {
+                        Text("已超过 $OPENING_CUSTOM_MAX_CHARS 字上限，请删减后再使用",
+                            fontSize = 10.5.sp, color = Wx.Danger, modifier = Modifier.padding(top = 4.dp))
                     }
                 }
-                Spacer(Modifier.height(6.dp))
-                Surface(
-                    shape = RoundedCornerShape(10.dp), color = Wx.GreenSoft,
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp).clickable { onPick(null) },
-                ) {
-                    Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
-                        Text("让 AI 现编", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Wx.GreenDark)
-                        Text("按你们最近的聊天记录生成一段新开场白", fontSize = 11.sp, color = Wx.Sub,
-                            modifier = Modifier.padding(top = 2.dp))
+            } else {
+                Column(Modifier.fillMaxWidth()) {
+                    Text(openingPickerIntro(characterName, openings.size),
+                        fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.padding(bottom = 8.dp))
+                    openings.forEachIndexed { idx, o ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp), color = Wx.ChipBg,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp).clickable { onPick(o) },
+                        ) {
+                            Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                                Text(o.title.ifBlank { "开场白 ${idx + 1}" }, fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold, color = Wx.Text)
+                                Text(o.content.trim(), fontSize = 12.sp, color = Wx.Sub, lineHeight = 17.sp,
+                                    maxLines = 4, overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(top = 3.dp))
+                            }
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp), color = Wx.GreenSoft,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp).clickable {
+                            customText = ""
+                            customMode = true
+                        },
+                    ) {
+                        Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                            Text("自己写一个", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Wx.GreenDark)
+                            Text("写一段只用于本次小剧场的开场", fontSize = 11.sp, color = Wx.Sub,
+                                modifier = Modifier.padding(top = 2.dp))
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp), color = Wx.GreenSoft,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp).clickable { onPick(null) },
+                    ) {
+                        Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                            Text("让 AI 现编", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Wx.GreenDark)
+                            Text("按你们最近的聊天记录生成一段新开场白", fontSize = 11.sp, color = Wx.Sub,
+                                modifier = Modifier.padding(top = 2.dp))
+                        }
                     }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("取消", color = Wx.Sub) } },
+        confirmButton = {
+            if (customMode) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { clearAndDismiss() }) { Text("取消", color = Wx.Sub) }
+                    val canSubmit = openingCustomSubmission(customText) != null
+                    TextButton(
+                        enabled = canSubmit,
+                        onClick = {
+                            val submitted = openingCustomSubmission(customText)
+                            if (submitted != null) {
+                                customMode = false
+                                customText = ""
+                                onCustom(submitted)
+                            }
+                        },
+                    ) { Text("用这段开场", color = if (canSubmit) Wx.Green else Wx.Sub) }
+                }
+            } else {
+                TextButton(onClick = { clearAndDismiss() }) { Text("取消", color = Wx.Sub) }
+            }
+        },
     )
 }

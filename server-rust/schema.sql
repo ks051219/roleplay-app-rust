@@ -128,6 +128,7 @@ CREATE TABLE characters (
   gender         TEXT NOT NULL DEFAULT '女',
   nsfw_enabled   INTEGER NOT NULL DEFAULT 0,
   seed_json      TEXT NOT NULL DEFAULT '{}',
+  post_history_instructions TEXT NOT NULL DEFAULT '',
   relation_stage TEXT NOT NULL DEFAULT '初识',
   training_stage TEXT NOT NULL DEFAULT '未服',
   heart_defense_stage TEXT NOT NULL DEFAULT '戒备',

@@ -1,7 +1,4 @@
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import java.util.TimeZone
+import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -9,27 +6,25 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-// versionCode 从 android/version-code.txt 读取（下一次构建使用）；成功产出 APK 后由 scripts/advance_android_version.py 推进
-val appVersionCode = rootProject.file("version-code.txt").readText().trim().toIntOrNull()
-    ?: throw GradleException("android/version-code.txt 缺少有效的 versionCode")
-if (appVersionCode < 45) {
-    throw GradleException("android/version-code.txt 的 versionCode 必须 >= 45，当前为 $appVersionCode")
+// 深度测试独立测试包：只读取分支专用 android/deep-test-version.properties，不读取/不修改主线 version-code.txt 与推进脚本。
+// 递增方式：手动编辑 android/deep-test-version.properties 的 versionCode（建议每次 +1，预留段 910001 起）和 versionName（如 deep-test-1.0.1-YYYYMMDD）。
+val deepTestVersionProps = Properties().apply {
+    val f = rootProject.file("deep-test-version.properties")
+    if (!f.exists()) throw GradleException("android/deep-test-version.properties 不存在")
+    f.inputStream().use { load(it) }
 }
-val versionSeq = appVersionCode - 45
-val versionMajor = 1 + versionSeq / 100
-val versionMinor = (versionSeq / 10) % 10
-val versionPatch = versionSeq % 10
-val buildDate = SimpleDateFormat("yyyyMMdd", Locale.US).apply {
-    timeZone = TimeZone.getTimeZone("Asia/Shanghai")
-}.format(Date())
-val appVersionName = "$versionMajor.$versionMinor.$versionPatch-beta-$buildDate"
+val appVersionCode = deepTestVersionProps.getProperty("versionCode")?.trim()?.toIntOrNull()
+    ?: throw GradleException("android/deep-test-version.properties 缺少有效的 versionCode")
+val appVersionName = deepTestVersionProps.getProperty("versionName")?.trim()?.takeIf { it.isNotEmpty() }
+    ?: throw GradleException("android/deep-test-version.properties 缺少有效的 versionName")
 
 android {
     namespace = "com.dragon.roleplay"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.dragon.roleplay.rusttest"
+        // 独立测试包：与主线 com.dragon.roleplay.rusttest 及舞台测试包区分，可共存安装
+        applicationId = "com.dragon.roleplay.deeptest"
         minSdk = 26
         targetSdk = 35
         versionCode = appVersionCode

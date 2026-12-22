@@ -68,6 +68,7 @@ object Routes {
     const val PERSONA = "persona/{cid}"
     const val PROVIDERS = "providers"
     const val SETTINGS = "settings"
+    const val ADULT_CHARACTERS = "adult-characters"
     const val QUICK_REPLIES = "quick-replies/{cid}"
     const val USER_PERSONAS = "user-personas"
     const val REGEX_RULES = "regex-rules"
@@ -136,7 +137,7 @@ fun AppNav(vm: AppViewModel) {
                 nav.navigate(Routes.CHARACTERS) { popUpTo(Routes.LOGIN) { inclusive = true } }
             }
             vm.refreshStageLabel()
-            // 默认锁定：本机未解锁时幂等关闭服务器全局成人开关（不删数据、不动逐角色开关）。
+            // 默认锁定：本机未解锁时幂等关闭服务器全局深度内容开关（不删数据、不动逐角色开关）。
             if (unlocked) vm.enforceAdultLockIfNeeded()
             // 启动时查一次记忆整理是否连续失败，有记录就提示一次（下次整理成功后记录清除）。
             if (unlocked) vm.notifyExtractAlert()
@@ -263,6 +264,7 @@ fun AppNav(vm: AppViewModel) {
                 composable(Routes.PERSONA) { PersonaScreen(vm, nav, it.arguments?.getString("cid").orEmpty()) }
                 composable(Routes.PROVIDERS) { ProviderScreen(vm, nav) }
                 composable(Routes.SETTINGS) { SettingsScreen(vm, nav) }
+                composable(Routes.ADULT_CHARACTERS) { AdultCharactersScreen(vm, nav) }
                 composable(Routes.QUICK_REPLIES) {
                     QuickReplyScreen(vm, nav, it.arguments?.getString("cid").orEmpty())
                 }

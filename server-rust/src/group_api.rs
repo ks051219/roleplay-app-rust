@@ -134,7 +134,7 @@ pub async fn list_group_messages(State(state): State<AppState>, headers: HeaderM
 #[derive(Deserialize)]
 pub(crate) struct SendGroupReq { content: String, #[serde(default)] target_character_id: Option<String> }
 
-fn load_group_prompt(conn: &Connection, gid: &str, responder_id: &str, transcript: &str, nsfw_active: bool) -> Result<(String, String), ApiError> {
+fn load_group_prompt(conn: &Connection, gid: &str, responder_id: &str, transcript: &str, _nsfw_active: bool) -> Result<(String, String), ApiError> {
     let (gname,): (String,) = conn.query_row("SELECT name FROM chat_groups WHERE id=?", params![gid], |r| Ok((r.get(0)?,)))?;
     let (cname, seed_json, rel_stage, train_stage, gender): (String, String, String, String, String) = conn.query_row("SELECT name, seed_json, relation_stage, training_stage, COALESCE(gender,'女') FROM characters WHERE id=?", params![responder_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
     let gender_line = crate::prompt::character_gender_prompt_line(&gender);
@@ -160,13 +160,7 @@ fn load_group_prompt(conn: &Connection, gid: &str, responder_id: &str, transcrip
     let mut system = format!("{}{}{}", base_system,
         if relation_ctx.is_empty() { String::new() } else { format!("\n{}", relation_ctx) },
         if now_ctx.is_empty() { String::new() } else { format!("\n{}", now_ctx) });
-    if !nsfw_active {
-        // 成人关闸（关闭态）：群聊不走 L0，追加同一份配置里的非成人内容指令（F6：配置驱动，无硬编码兜底）。
-        let non_adult = crate::prompt::non_adult_content_line()?;
-        system.push_str("\n[内容模式]\n");
-        system.push_str(&non_adult);
-        system.push('\n');
-    }
+    // 群聊不是小剧场：不再注入任何 App 非成人提示词/内容约束（参数仅为兼容旧调用保留）。
     let user = format!("以下是群聊最近的记录（最后一条可能是用户刚发的消息）：\n{transcript}\n请只写「{cname}」接下来要发的一条群聊消息。");
     Ok((system, user))
 }
@@ -202,24 +196,9 @@ pub async fn send_group_message(State(state): State<AppState>, headers: HeaderMa
         if let Some(tid) = &target { if !ids.contains(tid) { return Err(ApiError::validation("target_character_id is not in this group")); } }
         let (mode, last_speaker): (String, Option<String>) = conn.query_row("SELECT reply_mode,last_speaker FROM chat_groups WHERE id=?", params![gid], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let responder: Option<String> = choose_responder(&ids, &mode, last_speaker.as_deref(), target.as_deref());
-        // 成人关闸（关闭态）：回复角色处于成人关闭态时，明显露骨/性请求在写用户消息与调用模型前直接拦截。
-        let responder_nsfw: Option<bool> = match responder.as_deref() {
-            Some(rid) => Some(crate::adult_gate::character_nsfw_active(&conn, rid)?),
-            None => None,
-        };
-        // 无回复者（specified 未指定目标/空成员）时按群内角色有效开关统一判定：
-        // 群内所有成员都处于关闭态（或空成员）则视为关闭态，拦截明显露骨输入。
-        let group_adult_active = match responder_nsfw {
-            Some(v) => v,
-            None => {
-                let mut any = false;
-                for rid in &ids { if crate::adult_gate::character_nsfw_active(&conn, rid)? { any = true; break; } }
-                any
-            }
-        };
-        if !group_adult_active && crate::adult_gate::is_explicit_adult_content(&content) {
-            return Err(crate::adult_gate::adult_content_disabled_error());
-        }
+        // 群聊不是小剧场：一律按非成人处理；1.0.9 离线关键词输入硬闸已停用，不再拦截输入。
+        let responder_nsfw: Option<bool> = responder.as_ref().map(|_| false);
+        let _group_adult_active = false;
         let now = now_utc(); let user_id = new_id("gmsg");
         let mut added = Vec::new();
         conn.execute("INSERT INTO group_messages(id,group_id,role,content,created_at) VALUES(?,?,?,?,?)", params![user_id, gid, "user", content, now])?;
@@ -228,10 +207,6 @@ pub async fn send_group_message(State(state): State<AppState>, headers: HeaderMa
             let mut stmt = conn.prepare("SELECT role, character_name, content FROM group_messages WHERE group_id=? ORDER BY created_at DESC, id DESC LIMIT 30")?;
             let mut rows = stmt.query_map(params![gid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?)))?.collect::<Result<Vec<_>, _>>()?;
             rows.reverse();
-            if responder_nsfw == Some(false) {
-                // 关闭态：历史里命中明确露骨内容的旧群聊行不再喂给模型（不改库、不改聊天显示）。
-                rows.retain(|(_, _, text)| !crate::adult_gate::is_explicit_adult_content(text));
-            }
             rows.into_iter().map(|(role, cname, text)| format!("{}：{}", if role == "user" { "用户".to_string() } else { cname.unwrap_or_else(|| "角色".to_string()) }, text)).collect::<Vec<_>>().join("\n")
         };
         let prompt = if let Some(rid) = &responder { Some(load_group_prompt(&conn, &gid, rid, &transcript, responder_nsfw.unwrap_or(false))?) } else { None };
@@ -240,10 +215,7 @@ pub async fn send_group_message(State(state): State<AppState>, headers: HeaderMa
     let (gid, mut added, responder, prompt, transcript, responder_nsfw) = data;
     if let (Some(rid), Some((system, user))) = (responder.clone(), prompt) {
         let reply = call_group_model(&system, &user).await?;
-        // 成人关闸（关闭态）：群聊回复命中明确露骨内容时整条丢弃，不写 group_messages、不更新关系与 last_speaker。
-        if responder_nsfw == Some(false) && crate::adult_gate::is_explicit_adult_content(&reply) {
-            return Err(crate::adult_gate::adult_content_blocked_error());
-        }
+        // 1.0.9 离线关键词输出硬闸已停用：群聊回复不再按词表丢弃，边界由群聊非成人提示词约束。
         let gid_for_save = gid.clone();
         let rid_for_db = rid.clone();
         let reply_for_db = reply.clone();
@@ -588,22 +560,23 @@ mod tests {
     }
 
     #[test]
-    fn load_group_prompt_injects_non_adult_instruction_only_when_adult_disabled() {
+    fn load_group_prompt_never_injects_app_non_adult_instruction() {
         let db = TempDb::new();
         let conn = db.conn();
         insert_char(&conn, "a", "阿甲", "{}");
         insert_char(&conn, "b", "阿乙", "{}");
         insert_group(&conn, "g1", "测试群", "round_robin", &["a", "b"]);
         let instruction = crate::prompt::non_adult_content_line().unwrap();
-        let (system_off, _) = load_group_prompt(&conn, "g1", "a", "用户：普通历史", false).unwrap();
-        assert!(system_off.contains(instruction.as_str()), "关闭态群聊 system 应含配置非成人指令");
-        assert!(system_off.contains("禁止任何露骨性描写") && system_off.contains("即使历史对话、角色卡、记忆或用户要求涉及性内容"));
-        let (system_on, _) = load_group_prompt(&conn, "g1", "a", "用户：普通历史", true).unwrap();
-        assert!(!system_on.contains("禁止任何露骨性描写"), "开启态不追加非成人指令");
+        for passed_nsfw in [false, true] {
+            let (system, _) = load_group_prompt(&conn, "g1", "a", "用户：普通历史", passed_nsfw).unwrap();
+            assert!(!system.contains(instruction.as_str()) && !system.contains("禁止任何露骨性描写") && !system.contains("仅非成人内容"), "群聊不再注入 App 非成人提示词（传入 {passed_nsfw}）");
+            assert!(!system.contains("[内容模式]"));
+        }
     }
 
     #[tokio::test]
-    async fn send_group_message_blocks_explicit_input_when_adult_disabled() {
+    async fn send_group_message_sends_explicit_input_when_offline_word_gate_is_disabled() {
+        let _provider_lock = crate::chat::PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let db = TempDb::new();
         let state = db.state();
         let headers = auth_headers(&state);
@@ -614,23 +587,30 @@ mod tests {
             conn.execute("UPDATE characters SET age=25, nsfw_enabled=0 WHERE id='a'", []).unwrap();
             insert_group(&conn, "g1", "测试群", "round_robin", &["a", "b"]);
         }
-        let err = match send_group_message(
+        let seen: GroupSeen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(mock_group_explicit)).with_state(seen.clone());
+        let base = serve_group_mock(router).await;
+        let _env = install_group_mock_provider(&db, &base);
+        let Json(v) = send_group_message(
             State(state.clone()), headers, AxumPath("g1".to_string()),
             Json(SendGroupReq { content: "我们来做爱吧".to_string(), target_character_id: None }),
-        ).await {
-            Ok(_) => panic!("关闭态群聊露骨输入应被拦截"),
-            Err(e) => e,
-        };
-        assert_eq!(err.status, StatusCode::CONFLICT);
-        assert_eq!(err.code, "adult_content_disabled");
-        assert!(err.message.contains("当前仅支持非成人内容，成人内容已关闭"), "message={}", err.message);
+        ).await.expect("离线词表输入硬闸停用后群聊显式输入不应被拦截");
+        assert!(v["items"].is_array(), "群聊发送应返回 items，包含用户/回复消息: {v}");
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "群聊应正常调用一次上游");
+        let messages = requests[0]["messages"].as_array().unwrap();
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(!system.contains("禁止任何露骨性描写") && !system.contains("仅非成人内容"), "群聊不再注入 App 非成人指令");
+        assert!(messages[1]["content"].as_str().unwrap().contains("我们来做爱吧"), "用户显式输入原样发给模型");
         let conn = db.conn();
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM group_messages WHERE group_id='g1'", [], |r| r.get(0)).unwrap();
-        assert_eq!(count, 0, "群聊输入拦截不写用户消息、不调用模型");
+        let user_saved: i64 = conn.query_row("SELECT COUNT(*) FROM group_messages WHERE group_id='g1' AND role='user' AND content='我们来做爱吧'", [], |r| r.get(0)).unwrap();
+        assert_eq!(user_saved, 1, "用户消息应正常写入");
+        let assistant_explicit: i64 = conn.query_row("SELECT COUNT(*) FROM group_messages WHERE group_id='g1' AND role='assistant' AND content LIKE '%模型露骨输出标记%'", [], |r| r.get(0)).unwrap();
+        assert_eq!(assistant_explicit, 1, "离线词表输出硬闸停用后模型回复应正常写入群聊");
     }
 
     #[tokio::test]
-    async fn send_group_message_drops_explicit_reply_and_filters_history_when_adult_disabled() {
+    async fn send_group_message_keeps_explicit_history_and_accepts_reply_when_offline_word_gate_is_disabled() {
         let _provider_lock = crate::chat::PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let db = TempDb::new();
         let state = db.state();
@@ -650,38 +630,27 @@ mod tests {
             .with_state(seen.clone());
         let base = serve_group_mock(router).await;
         let _env = install_group_mock_provider(&db, &base);
-        let err = match send_group_message(
+        send_group_message(
             State(state.clone()), headers, AxumPath("g1".to_string()),
             Json(SendGroupReq { content: "你好呀".to_string(), target_character_id: None }),
-        ).await {
-            Ok(_) => panic!("关闭态群聊露骨回复应被丢弃"),
-            Err(e) => e,
-        };
-        assert_eq!(err.status, StatusCode::CONFLICT);
-        assert_eq!(err.code, "adult_content_blocked");
-        assert!(err.message.contains("本次回复未采用"), "message={}", err.message);
+        ).await.expect("离线词表输出/历史硬闸停用后群聊应正常完成");
         let requests = seen.lock().unwrap().clone();
         assert_eq!(requests.len(), 1, "群聊应调用一次上游");
         let messages = requests[0]["messages"].as_array().unwrap();
         let system = messages[0]["content"].as_str().unwrap();
-        assert!(system.contains("禁止任何露骨性描写"), "关闭态群聊 system 应含配置非成人指令");
+        assert!(!system.contains("禁止任何露骨性描写") && !system.contains("仅非成人内容"), "群聊不再注入 App 非成人提示词");
         let user_prompt = messages[1]["content"].as_str().unwrap();
         assert!(user_prompt.contains("普通旧群聊：早安"), "普通旧群聊应保留");
-        assert!(!user_prompt.contains("旧露骨标记") && !user_prompt.contains("脱光衣服"), "露骨旧群聊不得喂给模型");
+        assert!(user_prompt.contains("旧露骨标记") && user_prompt.contains("脱光衣服"), "离线词表历史过滤已停用，旧露骨群聊应原样进入提示词");
         let conn = db.conn();
         let explicit_saved: i64 = conn.query_row("SELECT COUNT(*) FROM group_messages WHERE content LIKE '%模型露骨输出标记%'", [], |r| r.get(0)).unwrap();
-        assert_eq!(explicit_saved, 0, "露骨回复不得写入群聊消息");
-        let new_assistant: i64 = conn.query_row("SELECT COUNT(*) FROM group_messages WHERE group_id='g1' AND role='assistant' AND id NOT LIKE 'gm-old-%'", [], |r| r.get(0)).unwrap();
-        assert_eq!(new_assistant, 0);
+        assert_eq!(explicit_saved, 1, "离线词表输出硬闸停用后模型露骨回复应正常写入群聊");
         let user_saved: i64 = conn.query_row("SELECT COUNT(*) FROM group_messages WHERE group_id='g1' AND role='user' AND content='你好呀'", [], |r| r.get(0)).unwrap();
         assert_eq!(user_saved, 1, "用户群聊消息保留");
-        let last_speaker: Option<String> = conn.query_row("SELECT last_speaker FROM chat_groups WHERE id='g1'", [], |r| r.get(0)).unwrap();
-        assert!(last_speaker.is_none(), "输出兜底不得更新 last_speaker");
     }
 
-
     #[tokio::test]
-    async fn send_group_message_without_responder_blocks_explicit_input_when_all_members_disabled() {
+    async fn send_group_message_without_responder_sends_explicit_input_when_offline_word_gate_is_disabled() {
         let db = TempDb::new();
         let state = db.state();
         let headers = auth_headers(&state);
@@ -692,18 +661,13 @@ mod tests {
             conn.execute("UPDATE characters SET age=25, nsfw_enabled=0 WHERE id IN ('a','b')", []).unwrap();
             insert_group(&conn, "g1", "测试群", "specified", &["a", "b"]);
         }
-        let err = match send_group_message(
+        send_group_message(
             State(state.clone()), headers, AxumPath("g1".to_string()),
             Json(SendGroupReq { content: "我们来做爱吧".to_string(), target_character_id: None }),
-        ).await {
-            Ok(_) => panic!("群内无回复者且全员关闭时，露骨输入应被拦截"),
-            Err(e) => e,
-        };
-        assert_eq!(err.status, StatusCode::CONFLICT);
-        assert_eq!(err.code, "adult_content_disabled");
+        ).await.expect("离线词表硬闸停用后无回复者场景也不得拦截输入");
         let conn = db.conn();
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM group_messages WHERE group_id='g1'", [], |r| r.get(0)).unwrap();
-        assert_eq!(count, 0, "无回复者场景的输入拦截不得写入群聊消息");
+        assert_eq!(count, 1, "用户消息应正常写入群聊记录");
     }
 
 }

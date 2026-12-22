@@ -99,7 +99,7 @@ fun NewCharacterScreen(vm: AppViewModel, nav: NavHostController) {
                     }
                 }
                 if (ageText.toIntOrNull()?.let { it in 1..17 } == true) {
-                    Text("未满 18 岁：只使用非成人内容，成人开关会锁定关闭。",
+                    Text("未满 18 岁：只使用非深度内容，深度内容开关会锁定关闭。",
                         fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(top = 4.dp))
                 }
                 // 第二行：角色性别下拉（女 ∨）+ 初始关系并排

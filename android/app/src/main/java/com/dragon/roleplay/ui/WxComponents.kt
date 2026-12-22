@@ -1,6 +1,9 @@
 package com.dragon.roleplay.ui
 
+import android.widget.Toast
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -16,8 +19,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
@@ -268,5 +279,52 @@ fun WxSheetButtons(cancelText: String = "取消", saveText: String = "保存",
             shape = RoundedCornerShape(8.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Wx.Green),
         ) { Text(saveText, fontSize = 15.sp) }
+    }
+}
+
+/**
+ * 小剧场顶栏双爱心角标（豆沙粉 #9B6F79）：18×18dp 占位、无底框无胶囊。
+ * 主心约 12.2×11.2dp 在左下，小心约 8.6×8.0dp 在右上，实心交叠处用背景色留约 1.2dp 细缝。
+ * 读屏/长按提示“深度内容已开启”；普通聊天不调用（由 adultTheaterActive 控制）。
+ */
+@Composable
+internal fun DoubleHeartBadge(modifier: Modifier = Modifier, background: Color = Wx.Bg) {
+    val ctx = LocalContext.current
+    val bg = background
+    val heartColor = Color(0xFF9B6F79)
+    Canvas(
+        modifier = modifier.size(18.dp)
+            .semantics { contentDescription = "深度内容已开启" }
+            .pointerInput(Unit) {
+                detectTapGestures(onLongPress = {
+                    Toast.makeText(ctx, "深度内容已开启", Toast.LENGTH_SHORT).show()
+                })
+            },
+    ) {
+        val u = size.width / 18f
+        fun heart(oxDp: Float, oyDp: Float, wDp: Float, hDp: Float): Path {
+            val ox = oxDp * u
+            val oy = oyDp * u
+            val w = wDp * u
+            val h = hDp * u
+            val cx = ox + w / 2f
+            val bottom = oy + h
+            return Path().apply {
+                moveTo(cx, bottom)
+                cubicTo(ox + w * 0.05f, oy + h * 0.70f, ox, oy + h * 0.42f, ox, oy + h * 0.28f)
+                cubicTo(ox, oy + h * 0.08f, ox + w * 0.18f, oy, ox + w * 0.34f, oy)
+                cubicTo(ox + w * 0.45f, oy, ox + w * 0.52f, oy + h * 0.07f, cx, oy + h * 0.18f)
+                cubicTo(ox + w * 0.68f, oy + h * 0.07f, ox + w * 0.76f, oy, ox + w * 0.87f, oy)
+                cubicTo(ox + w * 0.96f, oy, ox + w, oy + h * 0.10f, ox + w, oy + h * 0.28f)
+                cubicTo(ox + w, oy + h * 0.46f, ox + w * 0.86f, oy + h * 0.68f, cx, bottom)
+                close()
+            }
+        }
+        val mainHeart = heart(0.5f, 6.0f, 12.2f, 11.2f)
+        val smallHeart = heart(8.6f, 0.4f, 8.6f, 8.0f)
+        drawPath(mainHeart, heartColor)
+        // 背景色环宽 2.4dp，填充小心后仅交叠处外侧留下约 1.2dp 背景细缝，无描边。
+        drawPath(smallHeart, bg, style = Stroke(width = 2.4f * u, join = StrokeJoin.Round, cap = StrokeCap.Round))
+        drawPath(smallHeart, heartColor)
     }
 }

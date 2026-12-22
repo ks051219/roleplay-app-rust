@@ -263,35 +263,42 @@ fun ImportTavernCardScreen(vm: AppViewModel, nav: NavHostController) {
 
                 Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 14.dp)) {
                     Spacer(Modifier.height(6.dp))
-                    WxField("角色名（可改，1–40 字）", nameInput, { s ->
-                        nameInput = s
-                    }, placeholder = "角色名", singleLine = true)
-                    WxField("年龄（1–130，默认 25）", ageText, { s ->
-                        ageText = s.filter { it.isDigit() }.take(3)
-                    }, placeholder = "25", singleLine = true,
-                        keyboard = KeyboardOptions(keyboardType = KeyboardType.Number))
-                    if (under18) {
-                        Text("未满 18 岁：只使用非成人内容，NSFW 开关会锁定关闭。",
-                            fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(top = 4.dp))
-                    }
-                    Text("角色性别（必选）", fontSize = 12.sp, color = Wx.Sub,
-                        modifier = Modifier.padding(top = 10.dp, bottom = 4.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        IMPORT_GENDER_OPTIONS.forEach { g ->
-                            ImportGenderChip(g, gender == g, enabled = !busy && result == null) { gender = g }
+                        Column(Modifier.weight(2f)) {
+                            WxField("角色名（可改，1–40 字）", nameInput, { s ->
+                                nameInput = s
+                            }, placeholder = "角色名", singleLine = true, fitLabel = false)
+                        }
+                        Column(Modifier.weight(1f)) {
+                            WxField("年龄（1–130，默认 25）", ageText, { s ->
+                                ageText = s.filter { it.isDigit() }.take(3)
+                            }, placeholder = "25", singleLine = true, fitLabel = false,
+                                keyboard = KeyboardOptions(keyboardType = KeyboardType.Number))
                         }
                     }
-                    Row(Modifier.fillMaxWidth().padding(top = 10.dp)
-                        .background(Color.White, RoundedCornerShape(8.dp))
-                        .padding(horizontal = 11.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Column(Modifier.weight(1f)) {
-                            Text("开启成人内容（NSFW）", fontSize = 13.sp, color = Wx.Text)
-                            Text(if (under18) "未满 18 岁不能开启" else "默认关闭；由你自己决定是否开启",
-                                fontSize = 10.5.sp, color = Wx.Sub)
+                            Text("角色性别（必选）", fontSize = 12.sp, color = Wx.Sub,
+                                modifier = Modifier.padding(start = 2.dp, bottom = 2.dp))
+                            ImportGenderDropdown(gender, { gender = it }, enabled = !busy && result == null)
                         }
-                        Switch(checked = nsfw && !under18, enabled = !under18 && !busy,
-                            onCheckedChange = { nsfw = it })
+                        Column(Modifier.weight(1f)) {
+                            Spacer(Modifier.height(20.dp))
+                            Row(Modifier.fillMaxWidth().height(44.dp)
+                                .background(Color.White, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Text("开启深度内容", fontSize = 13.sp, color = Wx.Text, modifier = Modifier.weight(1f))
+                                Switch(checked = nsfw && !under18, enabled = !under18 && !busy,
+                                    onCheckedChange = { nsfw = it })
+                            }
+                            Text(if (under18) "未满 18 岁不能开启" else "默认关闭；由你自己决定是否开启",
+                                fontSize = 10.5.sp, color = Wx.Sub, modifier = Modifier.padding(start = 2.dp, top = 4.dp))
+                        }
+                    }
+                    if (under18) {
+                        Text("未满 18 岁：只使用非深度内容，深度内容开关会锁定关闭。",
+                            fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(top = 4.dp))
                     }
                     Card(colors = CardDefaults.cardColors(containerColor = Color.White),
                         shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
@@ -381,14 +388,32 @@ private fun readFileBytes(ctx: Context, uri: Uri): ByteArray {
 }
 
 @Composable
-private fun ImportGenderChip(label: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = if (selected) Wx.Green else Wx.ChipBg,
-        modifier = Modifier.clickable(enabled = enabled, onClick = onClick),
-    ) {
-        Text((if (selected) "✓ " else "") + label, fontSize = 13.sp,
-            color = if (selected) Color.White else Wx.Text,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp))
+private fun ImportGenderDropdown(value: String, onChange: (String) -> Unit, enabled: Boolean) {
+    var open by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth().height(44.dp)
+                .background(if (enabled) Color.White else Color(0xFFF2F2F2), RoundedCornerShape(8.dp))
+                .clickable(enabled = enabled) { open = true }
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = value.ifBlank { "请选择" },
+                fontSize = 14.sp,
+                color = if (value.isBlank()) Wx.Sub else Wx.Text,
+                maxLines = 1,
+                modifier = Modifier.weight(1f),
+            )
+            Text("∨", fontSize = 13.sp, color = Wx.Sub)
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            IMPORT_GENDER_OPTIONS.forEach { g ->
+                DropdownMenuItem(
+                    text = { Text(g, fontSize = 14.sp, color = if (g == value) Wx.Green else Wx.Text) },
+                    onClick = { onChange(g); open = false },
+                )
+            }
+        }
     }
 }

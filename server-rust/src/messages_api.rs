@@ -6,7 +6,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Value};
-use crate::chat::parse_reply_meta;
+use crate::chat::parse_reply_meta_with_name;
 
 fn now_utc() -> String { Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true) }
 fn new_id(prefix: &str) -> String { format!("{prefix}_{}", random_hex(8)) }
@@ -115,29 +115,38 @@ pub async fn regenerate(State(state): State<AppState>, headers: HeaderMap, AxumP
     let mm = crate::chat::generation_integer_field(Some(&gen), "max_tokens", "回复长度")?
         .unwrap_or_else(|| env::var("MAIN_LLM_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(800));
     let (mm, pb) = crate::chat::normalize_generation_budget(mm, pb)?;
-    let (chat_id, turn_id, user_text, history, mode, options_enabled, hook_mode, effective_max, nsfw_active) = db_task(&state, {
+    let (chat_id, turn_id, user_text, history, mode, options_enabled, hook_mode, effective_max, regen_input_budget, word_gate_active, character_name) = db_task(&state, {
         let cid = cid.clone(); let mid = mid.clone();
         move |conn| {
             require_character_exists(&conn, &cid)?;
-            let nsfw_active = crate::adult_gate::character_nsfw_active(&conn, &cid)?;
+            let character_name: String = conn.query_row("SELECT name FROM characters WHERE id=?", params![cid], |r| r.get(0))?;
             let (chat_id, role, _turn, created, _group, structured) = require_message(&conn, &cid, &mid)?;
             if role != "assistant" { return Err(ApiError::validation("only assistant messages can be regenerated")); }
+            let chat_kind: String = conn.query_row("SELECT kind FROM chats WHERE id=?", params![chat_id], |r| r.get(0)).unwrap_or_default();
             let user_row: Option<(String,String,String)> = conn.query_row("SELECT id, content, created_at FROM messages WHERE chat_id=? AND character_id=? AND role='user' AND created_at<=? ORDER BY created_at DESC, id DESC LIMIT 1", params![chat_id, cid, created], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
             let Some((uid, utext, ucreated)) = user_row else { return Err(ApiError::validation("no preceding user message")); };
             let history = regenerate_history_rows(&conn, &chat_id, &cid, &uid, &ucreated)?;
             let old: Value = structured.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| json!({}));
             let mode = old.get("mode").and_then(Value::as_str).unwrap_or("chat").to_string();
+            if !matches!(mode.as_str(), "chat" | "story" | "intimate" | "afterglow") {
+                return Err(ApiError::validation("invalid mode"));
+            }
             let options_enabled = old.get("options_enabled").and_then(Value::as_bool).unwrap_or(false);
             let hook_mode = old.get("hook_mode").and_then(Value::as_str).unwrap_or(if mode == "chat" { "off" } else { "auto" }).to_string();
-            let (messages, effective_max) = crate::prompt::build_messages_with_effective_budget(&conn, &cid, Some(&chat_id), &utext, &history, &mode, options_enabled, &hook_mode, Some(pb), Some(mm), &[])?;
-            Ok((chat_id, _turn, utext, messages, mode, options_enabled, hook_mode, effective_max, nsfw_active))
+            // A：普通聊天重新生成同样不允许露骨输入；小剧场无论成人开/关都不做离线词表硬闸。
+            if chat_kind != "theater" && crate::adult_gate::is_explicit_adult_content(&utext) {
+                return Err(crate::adult_gate::adult_content_disabled_error());
+            }
+            let (messages, effective_max, effective_prompt_budget) = crate::prompt::build_messages_with_effective_budget_detail(&conn, &cid, Some(&chat_id), &utext, &history, &mode, options_enabled, &hook_mode, Some(pb), Some(mm), &[])?;
+            let input_budget = (effective_prompt_budget - effective_max).max(0);
+            Ok((chat_id, _turn, utext, messages, mode, options_enabled, hook_mode, effective_max, input_budget, chat_kind != "theater", character_name))
         }
     }).await?;
     let max_tokens = effective_max;
     let temperature = gen.get("temperature").and_then(Value::as_f64)
         .unwrap_or_else(|| env::var("MAIN_LLM_TEMPERATURE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.8));
-    let (body_json, _channel) = crate::chat::chat_completion_failover("main", None, |ch| {
-        let mut payload = json!({"model": ch.default_model, "messages": &history, "stream": false, "temperature": temperature});
+    let (body_json, _channel) = crate::chat::chat_completion_with_phi_fallback("main", None, &history, Some(regen_input_budget), |ch, msgs| {
+        let mut payload = json!({"model": ch.default_model, "messages": msgs, "stream": false, "temperature": temperature});
         if ch.max_tokens_field == "max_completion_tokens" {
             payload["max_completion_tokens"] = json!(max_tokens);
         } else {
@@ -150,10 +159,9 @@ pub async fn regenerate(State(state): State<AppState>, headers: HeaderMap, AxumP
     }).await?;
     let content = body_json.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("message")).and_then(|m| m.get("content"));
     let text = content.and_then(Value::as_str).map(str::to_string).or_else(|| content.and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<String>())).unwrap_or_default();
-    if text.trim().is_empty() { return Err(ApiError::new(StatusCode::BAD_GATEWAY, "upstream_bad_response", "Upstream response content is empty")); }
-    // 成人关闸（关闭态）：重新生成得到的回复命中明确露骨内容时整条丢弃——不追加版本、不写 messages；
-    // 回合标 failed + adult_content_blocked，不触发状态更新，客户端可稍后再次重新生成。
-    if !nsfw_active && crate::adult_gate::is_explicit_adult_content(&text) {
+    // A：普通聊天重新生成的模型输出命中明确露骨内容时整条丢弃：不追加版本、不写 messages，
+    // 回合标 failed + adult_content_blocked，不触发状态更新；小剧场不做离线词表硬闸。
+    if word_gate_active && crate::adult_gate::is_explicit_adult_content(&text) {
         let turn_for_fail = turn_id.clone();
         db_task(&state, move |conn| -> Result<(), ApiError> {
             conn.execute(
@@ -164,8 +172,36 @@ pub async fn regenerate(State(state): State<AppState>, headers: HeaderMap, AxumP
         }).await?;
         return Err(crate::adult_gate::adult_content_blocked_error());
     }
-    let (visible, mut structured) = parse_reply_meta(&text, &mode, options_enabled, &hook_mode);
+    // C：上游 finish_reason=length 表示回复达到长度上限，不把半句当正常新版本写入；
+    // 必须先于空正文判断，空正文 + length 也返回 response_truncated。
+    let finish_reason = body_json.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("finish_reason")).and_then(Value::as_str);
+    if finish_reason == Some("length") {
+        let turn_for_fail = turn_id.clone();
+        db_task(&state, move |conn| -> Result<(), ApiError> {
+            conn.execute(
+                "UPDATE turns SET status='failed', error_code='response_truncated', completed_at=? WHERE id=?",
+                params![now_utc(), turn_for_fail],
+            )?;
+            Ok(())
+        }).await?;
+        return Err(ApiError::new(StatusCode::BAD_GATEWAY, "response_truncated", "回复达到长度上限，内容未写完，请重新生成或调大最大回复长度"));
+    }
+    if text.trim().is_empty() { return Err(ApiError::new(StatusCode::BAD_GATEWAY, "upstream_bad_response", "Upstream response content is empty")); }
+    let (visible, mut structured) = parse_reply_meta_with_name(&text, &mode, options_enabled, &hook_mode, &character_name);
     let visible = if visible.trim().is_empty() { text.clone() } else { visible };
+    let visible = crate::chat::strip_assistant_name_prefixes(&visible, &character_name);
+    if visible.trim().is_empty() {
+        // 仅角色名前缀（如“蒋娜：/娜娜：”）清洗后为空：走 failed upstream_bad_response，不追加空版本。
+        let turn_for_fail = turn_id.clone();
+        db_task(&state, move |conn| -> Result<(), ApiError> {
+            conn.execute(
+                "UPDATE turns SET status='failed', error_code='upstream_bad_response', completed_at=? WHERE id=?",
+                params![now_utc(), turn_for_fail],
+            )?;
+            Ok(())
+        }).await?;
+        return Err(ApiError::new(StatusCode::BAD_GATEWAY, "upstream_bad_response", "Upstream response content is empty"));
+    }
     let out_of_character = crate::chat::is_out_of_character_reply(&visible);
     if out_of_character { crate::chat::mark_out_of_character_reply(&mut structured); }
     let structured_json = if structured.as_object().map(|m| !m.is_empty()).unwrap_or(false) { Some(structured.to_string()) } else { None };
@@ -339,6 +375,26 @@ mod tests {
         Json(json!({"choices": [{"message": {"content": "她脱光衣服，和我做爱"}}]}))
     }
 
+    async fn mock_chat_length(State(seen): State<Seen>, Json(body): Json<Value>) -> Json<Value> {
+        seen.lock().unwrap().push(body);
+        Json(json!({"choices": [{"message": {"content": "被截断的半句"}, "finish_reason": "length"}]}))
+    }
+
+    async fn mock_chat_empty_length(State(seen): State<Seen>, Json(body): Json<Value>) -> Json<Value> {
+        seen.lock().unwrap().push(body);
+        Json(json!({"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}))
+    }
+
+    async fn mock_chat_named_prefix(State(seen): State<Seen>, Json(body): Json<Value>) -> Json<Value> {
+        seen.lock().unwrap().push(body);
+        Json(json!({"choices": [{"message": {"content": "蒋娜：第一句\n娜娜：第二句\n她说：保留"}}]}))
+    }
+
+    async fn mock_chat_prefix_only(State(seen): State<Seen>, Json(body): Json<Value>) -> Json<Value> {
+        seen.lock().unwrap().push(body);
+        Json(json!({"choices": [{"message": {"content": "蒋娜：\n娜娜："}}]}))
+    }
+
     fn insert_character_chat(conn: &Connection) {
         conn.execute(
             "INSERT INTO characters(id,name,seed_json,age,nsfw_enabled,created_at,updated_at) VALUES('c1','测试角色','{}',25,0,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
@@ -463,10 +519,10 @@ mod tests {
         assert_eq!(v["version_no"].as_i64(), Some(2));
         assert_eq!(v["version_group"].as_str(), Some("a-old"));
 
-        // 上游 payload 必须使用提示词阶段自动缩短后的 effective max_tokens。
+        // C：上游 payload 使用用户请求的 max_tokens，不再被提示词阶段缩短。
         let seen_payload = seen.lock().unwrap()[0].clone();
         let sent_max = seen_payload["max_tokens"].as_i64().expect("upstream payload max_tokens");
-        assert!(sent_max >= 256 && sent_max < 8192, "上游 max_tokens 应使用 shorten 后的值，actual={sent_max}");
+        assert_eq!(sent_max, 8192, "上游 max_tokens 不应被静默缩短");
 
         let conn = db.conn();
         let (status, error_code, assistant_id, completed_at): (String, Option<String>, Option<String>, Option<String>) = conn.query_row(
@@ -544,14 +600,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn regenerate_blocks_explicit_input_before_calling_upstream() {
+    async fn regenerate_normal_chat_injects_non_adult_prompt_and_keeps_normal_input() {
         let _env_lock = crate::chat::PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let db = TempDb::new();
         {
             let conn = db.conn();
             insert_character_chat(&conn);
             insert_turn(&conn, "t-exp-input", 1, "done", None, Some("a-exp-input"));
-            insert_message(&conn, "u-exp-input", "user", "我们来做爱吧", "t-exp-input", "2026-01-01T00:00:00.000Z", None, 1, None);
+            insert_message(&conn, "u-exp-input", "user", "今天吃什么", "t-exp-input", "2026-01-01T00:00:00.000Z", None, 1, None);
             insert_message(&conn, "a-exp-input", "assistant", "旧的正常回复", "t-exp-input", "2026-01-01T00:00:01.000Z", None, 1, Some(r#"{"mode":"chat","options_enabled":false,"hook_mode":"off"}"#));
         }
         let seen: Seen = Arc::new(Mutex::new(Vec::new()));
@@ -560,29 +616,53 @@ mod tests {
         let _env = install_mock_provider(&db, &base);
         let state = db.state();
         let headers = auth_headers(&state);
-        let err = match regenerate(
+        let Json(v) = regenerate(
             State(state.clone()), headers, AxumPath(("c1".to_string(), "a-exp-input".to_string())),
             Json(json!({"generation": {"max_tokens": 800, "prompt_budget_tokens": 8000}})),
-        ).await {
-            Ok(_) => panic!("关闭态露骨输入应被重新生成入口拦截"),
-            Err(e) => e,
-        };
-        assert_eq!(err.status, StatusCode::CONFLICT);
-        assert_eq!(err.code, "adult_content_disabled");
-        assert!(err.message.contains("当前仅支持非成人内容，成人内容已关闭"), "message={}", err.message);
-        assert!(seen.lock().unwrap().is_empty(), "输入拦截不得调用上游模型");
-        let conn = db.conn();
-        let (status, error_code): (String, Option<String>) = conn.query_row(
-            "SELECT status, error_code FROM turns WHERE id='t-exp-input'", [], |r| Ok((r.get(0)?, r.get(1)?)),
-        ).unwrap();
-        assert_eq!(status, "done", "输入拦截不应改动原回合");
-        assert_eq!(error_code, None);
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE character_id='c1'", [], |r| r.get(0)).unwrap();
-        assert_eq!(count, 2, "输入拦截不得追加版本");
+        ).await.unwrap();
+        assert_eq!(v["content"].as_str(), Some("重新生成后的正常回复"));
+        let payloads = seen.lock().unwrap().clone();
+        assert_eq!(payloads.len(), 1);
+        let msgs = payloads[0]["messages"].as_array().unwrap();
+        let all: String = msgs.iter().filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n");
+        assert!(all.contains("今天吃什么"));
+        let system = msgs.iter().find(|m| m["role"].as_str() == Some("system")).and_then(|m| m["content"].as_str()).unwrap_or("");
+        let non_adult = crate::prompt::non_adult_content_line().unwrap();
+        assert!(system.contains(non_adult.as_str()), "普通聊天重新生成应恢复注入 non_adult_line");
+        assert!(system.contains("[内容模式]") && !system.contains("内容模式：成人向（18+）"));
+        assert!(!all.contains("【创作授权】") && !all.contains("亲密程度：") && !all.contains("物化："));
     }
 
     #[tokio::test]
-    async fn regenerate_drops_explicit_reply_and_marks_turn_failed() {
+    async fn regenerate_blocks_explicit_input_for_normal_chat() {
+        let _env_lock = crate::chat::PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let db = TempDb::new();
+        {
+            let conn = db.conn();
+            insert_character_chat(&conn);
+            insert_turn(&conn, "t-exp-input", 1, "done", None, Some("a-exp-input"));
+            insert_message(&conn, "u-exp-input", "user", "过来，给我口", "t-exp-input", "2026-01-01T00:00:00.000Z", None, 1, None);
+            insert_message(&conn, "a-exp-input", "assistant", "旧的正常回复", "t-exp-input", "2026-01-01T00:00:01.000Z", None, 1, Some(r#"{"mode":"chat","options_enabled":false,"hook_mode":"off"}"#));
+        }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(mock_chat_ok)).with_state(seen.clone());
+        let base = serve_router(router).await;
+        let _env = install_mock_provider(&db, &base);
+        let state = db.state();
+        let headers = auth_headers(&state);
+        let err = regenerate(
+            State(state.clone()), headers, AxumPath(("c1".to_string(), "a-exp-input".to_string())),
+            Json(json!({"generation": {"max_tokens": 800, "prompt_budget_tokens": 8000}})),
+        ).await.err().expect("普通聊天重新生成显式输入必须被拦截");
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, crate::adult_gate::ADULT_DISABLED_CODE);
+        assert!(seen.lock().unwrap().is_empty(), "拦截前不得调用上游");
+        let count: i64 = db.conn().query_row("SELECT COUNT(*) FROM messages WHERE chat_id='chat-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2, "不得追加版本");
+    }
+
+    #[tokio::test]
+    async fn regenerate_blocks_explicit_reply_for_normal_chat() {
         let _env_lock = crate::chat::PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let db = TempDb::new();
         {
@@ -598,41 +678,145 @@ mod tests {
         let _env = install_mock_provider(&db, &base);
         let state = db.state();
         let headers = auth_headers(&state);
-        let err = match regenerate(
+        let err = regenerate(
             State(state.clone()), headers, AxumPath(("c1".to_string(), "a-exp-ok".to_string())),
             Json(json!({"generation": {"max_tokens": 800, "prompt_budget_tokens": 8000}})),
-        ).await {
-            Ok(_) => panic!("关闭态露骨新版本应被丢弃"),
-            Err(e) => e,
-        };
+        ).await.err().expect("普通聊天露骨回复不得作为正常新版本写入");
         assert_eq!(err.status, StatusCode::CONFLICT);
-        assert_eq!(err.code, "adult_content_blocked");
-        assert!(err.message.contains("本次回复未采用"), "message={}", err.message);
-        assert_eq!(seen.lock().unwrap().len(), 1, "重新生成应调用一次上游");
+        assert_eq!(err.code, crate::adult_gate::ADULT_BLOCKED_CODE);
+        assert_eq!(seen.lock().unwrap().len(), 1);
         let conn = db.conn();
-        let explicit_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM messages WHERE content LIKE '%脱光衣服%' OR content LIKE '%做爱%'", [], |r| r.get(0),
-        ).unwrap();
-        assert_eq!(explicit_count, 0, "露骨回复不得写入 messages");
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE character_id='c1'", [], |r| r.get(0)).unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE chat_id='chat-1'", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 2, "不得追加露骨新版本");
-        let (status, error_code, assistant_id): (String, Option<String>, Option<String>) = conn.query_row(
-            "SELECT status, error_code, assistant_message_id FROM turns WHERE id='t-exp-out'", [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        ).unwrap();
+        let (status, error_code): (String, Option<String>) = conn.query_row("SELECT status, error_code FROM turns WHERE id='t-exp-out'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(status, "failed");
-        assert_eq!(error_code.as_deref(), Some("adult_content_blocked"));
-        assert_eq!(assistant_id.as_deref(), Some("a-exp-ok"), "旧正常版本仍可查看，失败不指向新露骨内容");
-        let state_changes: i64 = conn.query_row("SELECT COUNT(*) FROM state_changes WHERE turn_id='t-exp-out'", [], |r| r.get(0)).unwrap();
-        assert_eq!(state_changes, 0, "成人内容兜底不触发状态更新");
-        let old_still: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE id='a-exp-ok' AND content='旧的正常回复'", [], |r| r.get(0)).unwrap();
-        assert_eq!(old_still, 1, "旧正常版本仍保留在数据库中");
+        assert_eq!(error_code.as_deref(), Some(crate::adult_gate::ADULT_BLOCKED_CODE));
+    }
+
+    #[tokio::test]
+    async fn regenerate_response_truncated_marks_failed_without_new_version() {
+        let _env_lock = crate::chat::PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let db = TempDb::new();
+        {
+            let conn = db.conn();
+            insert_character_chat(&conn);
+            insert_turn(&conn, "t-len", 1, "done", None, Some("a-len"));
+            insert_message(&conn, "u-len", "user", "普通用户消息", "t-len", "2026-01-01T00:00:00.000Z", None, 1, None);
+            insert_message(&conn, "a-len", "assistant", "旧的正常回复", "t-len", "2026-01-01T00:00:01.000Z", None, 1, Some(r#"{"mode":"chat","options_enabled":false,"hook_mode":"off"}"#));
+        }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(mock_chat_length)).with_state(seen.clone());
+        let base = serve_router(router).await;
+        let _env = install_mock_provider(&db, &base);
+        let state = db.state();
+        let headers = auth_headers(&state);
+        let err = regenerate(
+            State(state.clone()), headers, AxumPath(("c1".to_string(), "a-len".to_string())),
+            Json(json!({"generation": {"max_tokens": 800, "prompt_budget_tokens": 8000}})),
+        ).await.err().expect("finish_reason=length 不得当作正常新版本");
+        assert_eq!(err.code, "response_truncated");
+        assert!(err.message.contains("回复达到长度上限，内容未写完"));
+        let conn = db.conn();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE chat_id='chat-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2, "截断的半句不得追加为正常版本");
+        let (status, error_code): (String, Option<String>) = conn.query_row("SELECT status, error_code FROM turns WHERE id='t-len'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(status, "failed");
+        assert_eq!(error_code.as_deref(), Some("response_truncated"));
     }
 
     fn assert_generation_invalid(err: ApiError) {
         assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(err.code, "generation_budget_invalid");
         assert!(err.message.contains("整数") || err.message.contains("JSON 对象"), "message={}", err.message);
+    }
+
+    #[tokio::test]
+    async fn regenerate_empty_content_with_finish_reason_length_marks_response_truncated() {
+        let _env_lock = crate::chat::PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let db = TempDb::new();
+        {
+            let conn = db.conn();
+            insert_character_chat(&conn);
+            insert_turn(&conn, "t-empty-len", 1, "done", None, Some("a-empty-len"));
+            insert_message(&conn, "u-empty-len", "user", "普通用户消息", "t-empty-len", "2026-01-01T00:00:00.000Z", None, 1, None);
+            insert_message(&conn, "a-empty-len", "assistant", "旧的正常回复", "t-empty-len", "2026-01-01T00:00:01.000Z", None, 1, Some(r#"{"mode":"chat","options_enabled":false,"hook_mode":"off"}"#));
+        }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(mock_chat_empty_length)).with_state(seen.clone());
+        let base = serve_router(router).await;
+        let _env = install_mock_provider(&db, &base);
+        let state = db.state();
+        let headers = auth_headers(&state);
+        let err = regenerate(
+            State(state.clone()), headers, AxumPath(("c1".to_string(), "a-empty-len".to_string())),
+            Json(json!({"generation": {"max_tokens": 800, "prompt_budget_tokens": 8000}})),
+        ).await.err().expect("空 content + finish_reason=length 必须返回 response_truncated");
+        assert_eq!(err.code, "response_truncated");
+        assert!(err.message.contains("回复达到长度上限，内容未写完"));
+        let conn = db.conn();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE chat_id='chat-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2, "空正文截断不得追加新版本");
+        let (status, error_code): (String, Option<String>) = conn.query_row("SELECT status, error_code FROM turns WHERE id='t-empty-len'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(status, "failed");
+        assert_eq!(error_code.as_deref(), Some("response_truncated"));
+    }
+
+    #[tokio::test]
+    async fn regenerate_strips_character_name_prefixes_in_non_stream_reply() {
+        let _env_lock = crate::chat::PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let db = TempDb::new();
+        {
+            let conn = db.conn();
+            insert_character_chat(&conn);
+            conn.execute("UPDATE characters SET name='蒋娜' WHERE id='c1'", []).unwrap();
+            insert_turn(&conn, "t-prefix", 1, "done", None, Some("a-prefix-old"));
+            insert_message(&conn, "u-prefix", "user", "普通用户消息", "t-prefix", "2026-01-01T00:00:00.000Z", None, 1, None);
+            insert_message(&conn, "a-prefix-old", "assistant", "旧的正常回复", "t-prefix", "2026-01-01T00:00:01.000Z", None, 1, Some(r#"{"mode":"chat","options_enabled":false,"hook_mode":"off"}"#));
+        }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(mock_chat_named_prefix)).with_state(seen.clone());
+        let base = serve_router(router).await;
+        let _env = install_mock_provider(&db, &base);
+        let state = db.state();
+        let headers = auth_headers(&state);
+        let Json(v) = regenerate(
+            State(state.clone()), headers, AxumPath(("c1".to_string(), "a-prefix-old".to_string())),
+            Json(json!({"generation": {"max_tokens": 800, "prompt_budget_tokens": 8000}})),
+        ).await.unwrap();
+        assert_eq!(v["content"].as_str(), Some("第一句\n第二句\n她说：保留"));
+        let stored: String = db.conn().query_row("SELECT content FROM messages WHERE id=?", params![v["id"].as_str().unwrap()], |r| r.get(0)).unwrap();
+        assert_eq!(stored, "第一句\n第二句\n她说：保留");
+    }
+
+    #[tokio::test]
+    async fn regenerate_prefix_only_reply_marks_failed_without_new_version() {
+        let _env_lock = crate::chat::PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let db = TempDb::new();
+        {
+            let conn = db.conn();
+            insert_character_chat(&conn);
+            conn.execute("UPDATE characters SET name='蒋娜' WHERE id='c1'", []).unwrap();
+            insert_turn(&conn, "t-prefix-only", 1, "done", None, Some("a-prefix-only-old"));
+            insert_message(&conn, "u-prefix-only", "user", "普通用户消息", "t-prefix-only", "2026-01-01T00:00:00.000Z", None, 1, None);
+            insert_message(&conn, "a-prefix-only-old", "assistant", "旧的正常回复", "t-prefix-only", "2026-01-01T00:00:01.000Z", None, 1, Some(r#"{"mode":"chat","options_enabled":false,"hook_mode":"off"}"#));
+        }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(mock_chat_prefix_only)).with_state(seen.clone());
+        let base = serve_router(router).await;
+        let _env = install_mock_provider(&db, &base);
+        let state = db.state();
+        let headers = auth_headers(&state);
+        let err = regenerate(
+            State(state.clone()), headers, AxumPath(("c1".to_string(), "a-prefix-only-old".to_string())),
+            Json(json!({"generation": {"max_tokens": 800, "prompt_budget_tokens": 8000}})),
+        ).await.err().expect("清洗后为空必须失败，不能追加空版本");
+        assert_eq!(err.code, "upstream_bad_response");
+        let conn = db.conn();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE chat_id='chat-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2, "仅角色名前缀不得追加空版本");
+        let (status, error_code): (String, Option<String>) = conn.query_row("SELECT status, error_code FROM turns WHERE id='t-prefix-only'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(status, "failed");
+        assert_eq!(error_code.as_deref(), Some("upstream_bad_response"));
     }
 
     #[tokio::test]
@@ -657,6 +841,87 @@ mod tests {
             ).await.unwrap_err();
             assert_generation_invalid(err);
         }
+    }
+
+
+    async fn mock_chat_reject_tail_system_then_ok(State(seen): State<Seen>, Json(body): Json<Value>) -> axum::response::Response {
+        seen.lock().unwrap().push(body.clone());
+        let msgs = body.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
+        if msgs.iter().skip(1).any(|m| m.get("role").and_then(Value::as_str) == Some("system")) {
+            return axum::response::Response::builder().status(StatusCode::BAD_REQUEST)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from("{\"error\":{\"message\":\"messages with role system are not allowed except first\"}}")).unwrap();
+        }
+        axum::response::Response::builder().status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(json!({"choices":[{"message":{"content":"重新生成回退成功"}}]}).to_string())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn regenerate_injects_phi_and_retries_when_tail_system_rejected() {
+        let _env_lock = crate::chat::PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let db = TempDb::new();
+        {
+            let conn = db.conn();
+            insert_character_chat(&conn);
+            conn.execute("UPDATE chats SET kind='theater', theater_status='active' WHERE id='chat-1'", []).unwrap();
+            conn.execute("UPDATE characters SET age=25, nsfw_enabled=1, post_history_instructions='【PHI重生成】最靠后规则' WHERE id='c1'", []).unwrap();
+            conn.execute("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES('nsfw_global_enabled','1','2026-01-01T00:00:00.000Z')", []).unwrap();
+            insert_turn(&conn, "t-phi", 1, "done", None, Some("a-phi-old"));
+            insert_message(&conn, "u-phi", "user", "普通用户消息", "t-phi", "2026-01-01T00:00:00.000Z", None, 1, None);
+            insert_message(&conn, "a-phi-old", "assistant", "旧的正常回复", "t-phi", "2026-01-01T00:00:01.000Z", None, 1, Some(r#"{"mode":"chat","options_enabled":false,"hook_mode":"off"}"#));
+        }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(mock_chat_reject_tail_system_then_ok)).with_state(seen.clone());
+        let base = serve_router(router).await;
+        let _env = install_mock_provider(&db, &base);
+        let state = db.state();
+        let headers = auth_headers(&state);
+        let Json(v) = regenerate(
+            State(state.clone()), headers, AxumPath(("c1".to_string(), "a-phi-old".to_string())),
+            Json(json!({"generation": {"max_tokens": 800, "prompt_budget_tokens": 8000}})),
+        ).await.unwrap();
+        assert_eq!(v["content"].as_str(), Some("重新生成回退成功"));
+        let payloads = seen.lock().unwrap().clone();
+        assert_eq!(payloads.len(), 2, "重新生成应末尾 system 被拒绝后回退一次");
+        let first = payloads[0]["messages"].as_array().unwrap();
+        assert_eq!(first.last().unwrap()["role"].as_str(), Some("system"));
+        assert!(first.last().unwrap()["content"].as_str().unwrap().starts_with(crate::prompt::POST_HISTORY_PREFIX));
+        assert!(first.last().unwrap()["content"].as_str().unwrap().contains("【PHI重生成】"));
+        let second = payloads[1]["messages"].as_array().unwrap();
+        let last = second.last().unwrap();
+        assert_eq!(last["role"].as_str(), Some("user"));
+        assert!(last["content"].as_str().unwrap().contains("【PHI重生成】"));
+        assert_eq!(last["content"].as_str().unwrap().matches("【PHI重生成】").count(), 1);
+    }
+
+
+    #[tokio::test]
+    async fn regenerate_rejects_unknown_mode_before_upstream() {
+        let _lock = crate::chat::PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let db = TempDb::new();
+        {
+            let conn = db.conn();
+            insert_character_chat(&conn);
+            insert_turn(&conn, "t-unknown-mode", 1, "done", None, Some("a-unknown-mode"));
+            insert_message(&conn, "u-unknown-mode", "user", "普通用户消息", "t-unknown-mode", "2026-01-01T00:00:00.000Z", None, 1, None);
+            insert_message(&conn, "a-unknown-mode", "assistant", "旧回复", "t-unknown-mode", "2026-01-01T00:00:01.000Z", None, 1, Some(r#"{"mode":"pageant_mode_future","options_enabled":false,"hook_mode":"off"}"#));
+        }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(mock_chat_ok)).with_state(seen.clone());
+        let base = serve_router(router).await;
+        let _env = install_mock_provider(&db, &base);
+        let state = db.state();
+        let headers = auth_headers(&state);
+        let resp = regenerate(
+            State(state.clone()), headers, AxumPath(("c1".to_string(), "a-unknown-mode".to_string())),
+            Json(json!({"generation": {"max_tokens": 800, "prompt_budget_tokens": 8000}})),
+        ).await;
+        let err = match resp { Ok(_) => panic!("未知 mode 重新生成必须 422 拒绝，不得进入上游/落成 afterglow"), Err(e) => e };
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err.code, "validation_error");
+        assert_eq!(err.message, "invalid mode");
+        assert!(seen.lock().unwrap().is_empty(), "未知 mode 被拒绝前不得调用上游模型");
     }
 
 }

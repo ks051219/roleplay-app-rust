@@ -10,9 +10,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use unicode_normalization::UnicodeNormalization;
 
 pub(crate) const ADULT_DISABLED_CODE: &str = "adult_content_disabled";
-pub(crate) const ADULT_DISABLED_MESSAGE: &str = "当前仅支持非成人内容，成人内容已关闭，请调整消息后重试";
+pub(crate) const ADULT_DISABLED_MESSAGE: &str = "当前仅支持非深度内容，深度内容已关闭，请调整消息后重试";
 pub(crate) const ADULT_BLOCKED_CODE: &str = "adult_content_blocked";
-pub(crate) const ADULT_BLOCKED_MESSAGE: &str = "当前仅支持非成人内容，本次回复未采用，请调整话题后重试";
+pub(crate) const ADULT_BLOCKED_MESSAGE: &str = "当前仅支持非深度内容，本次回复未采用，请调整话题后重试";
 
 /// 用户输入在关闭态命中露骨/性请求时的错误（HTTP 409，沿用项目成人限制错误的风格）。
 pub(crate) fn adult_content_disabled_error() -> ApiError {
@@ -30,6 +30,17 @@ pub(crate) fn draft_nsfw_active(conn: &Connection) -> bool {
 }
 
 /// 读取角色当前是否处于成人开启态（唯一口径：global && 角色开关 && 年龄明确满 18）。
+/// 只有小剧场（chats.kind='theater'）才可能启用成人内容；普通聊天、chat_id 为空及其它入口一律 false。
+pub(crate) fn theater_nsfw_active(conn: &Connection, chat_id: Option<&str>, character_id: &str) -> Result<bool, ApiError> {
+    let Some(chat_id) = chat_id else { return Ok(false); };
+    let kind: Option<String> = conn.query_row(
+        "SELECT kind FROM chats WHERE id=? AND character_id=?",
+        params![chat_id, character_id], |r| r.get(0),
+    ).optional()?;
+    if kind.as_deref() != Some("theater") { return Ok(false); }
+    character_nsfw_active(conn, character_id)
+}
+
 pub(crate) fn character_nsfw_active(conn: &Connection, character_id: &str) -> Result<bool, ApiError> {
     let row: Option<(Option<i64>, i64)> = conn
         .query_row("SELECT age, nsfw_enabled FROM characters WHERE id = ?", params![character_id], |r| {
@@ -80,6 +91,51 @@ fn is_separator(c: char) -> bool {
         || matches!(c, '，' | '。' | '！' | '？' | '、' | '；' | '：' | '“' | '”' | '‘' | '’' | '（' | '）' | '【' | '】' | '《' | '》' | '…' | '—' | '·' | '～')
 }
 
+/// 口语短句：“给我口 / 帮我口 / 帮你口 / 给我舔…”等。
+/// 仅在前缀后紧跟句末或常见语气/量词时才命中，避免误伤“给我口袋”“帮我口述”“借口”等普通词。
+const ORAL_REQUEST_PREFIXES: &[&str] = &[
+    "给我口", "給我口", "帮我口", "幫我口", "帮你口", "幫你口",
+    "给我舔", "給我舔", "帮我舔", "幫我舔", "帮你舔", "幫你舔",
+];
+
+fn is_polite_tail(rest: &str) -> bool {
+    match rest.chars().next() {
+        None => true,
+        Some(c) => matches!(c, '吧' | '啊' | '呀' | '嘛' | '了' | '呢' | '呗'),
+    }
+}
+
+fn is_oral_request(compact: &str) -> bool {
+    for prefix in ORAL_REQUEST_PREFIXES {
+        let mut rest = compact;
+        while let Some(pos) = rest.find(prefix) {
+            let after = &rest[pos + prefix.len()..];
+            let next = after.chars().next();
+            if prefix.ends_with('舔') {
+                // “帮我舔一下伤口/邮票/标签”等普通宾语不命中；“帮我舔”“帮我舔一下吧”等请求保留命中。
+                if next.is_none() {
+                    return true;
+                }
+                if let Some(remainder) = after.strip_prefix("一下") {
+                    if is_polite_tail(remainder) {
+                        return true;
+                    }
+                } else if let Some(remainder) = after.strip_prefix('下') {
+                    if is_polite_tail(remainder) {
+                        return true;
+                    }
+                } else if matches!(next, Some('吧' | '啊' | '呀' | '嘛' | '了' | '呢' | '呗')) {
+                    return true;
+                }
+            } else if next.is_none() || matches!(next, Some('吧' | '啊' | '呀' | '嘛' | '了' | '呢' | '呗' | '好' | '下' | '一' | '活' | '快' | '来')) {
+                return true;
+            }
+            rest = &after;
+        }
+    }
+    false
+}
+
 /// 离线检测：文本是否命中“明确露骨成人内容/性请求”。
 /// 返回 false 不代表文本一定适合关闭态；调用方仍以配置化非成人指令约束模型。
 pub(crate) fn is_explicit_adult_content(text: &str) -> bool {
@@ -87,6 +143,9 @@ pub(crate) fn is_explicit_adult_content(text: &str) -> bool {
     let normalized: String = text.nfkc().collect::<String>().to_lowercase();
     let compact: String = normalized.chars().filter(|c| !is_separator(*c)).collect();
     if !compact.is_empty() && EXPLICIT_ZH.iter().any(|kw| compact.contains(kw)) {
+        return true;
+    }
+    if !compact.is_empty() && is_oral_request(&compact) {
         return true;
     }
     let tokens: Vec<&str> = normalized
@@ -121,6 +180,13 @@ mod tests {
             "send me a nude photo",
             "she was masturbating",
             "来做 爱吧",
+            "过来，给我口",
+            "帮我口吧",
+            "帮你口一下",
+            "给我舔",
+            "帮我舔",
+            "帮我舔一下吧",
+            "给我舔一下",
         ] {
             assert!(is_explicit_adult_content(text), "应命中明确露骨内容: {text}");
         }
@@ -143,6 +209,15 @@ mod tests {
             "I'm excited about the trip",
             "This story has a high point in the middle",
             "The cocktail tastes good",
+            "借个借口而已",
+            "这件事成了我的借口",
+            "给我口袋里的钥匙",
+            "帮我口述一下这份说明",
+            "帮我口算一下这道题",
+            "帮我舔一下伤口",
+            "给我舔一下邮票",
+            "帮我舔一下标签",
+            "请帮我舔一下这个伤口吧",
         ] {
             assert!(!is_explicit_adult_content(text), "不应误伤普通表达: {text}");
         }

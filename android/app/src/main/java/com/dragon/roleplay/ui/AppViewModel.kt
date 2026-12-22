@@ -89,7 +89,7 @@ class AppViewModel(
     }
 
     /** 快捷回复：按角色缓存；管理页改动后写回内存缓存，聊天页立即刷新。 */
-    /** 成人模式下第二轴（关系之外的那一轴）可选称呼：默契 / 驯服 / 臣服。 */
+    /** 深度内容模式下第二轴（关系之外的那一轴）可选称呼：默契 / 驯服 / 臣服。 */
     var adultTrainingLabel by mutableStateOf("默契")
         private set
 
@@ -119,7 +119,7 @@ class AppViewModel(
         com.dragon.roleplay.ui.ExtractAlertPolicy.message(alert)?.let { show(it) }
     }
 
-    /** 成人设置区本机解锁状态（仅界面隐藏与防误触，不是密码保护）；默认锁定，重启保持。 */
+    /** 深度内容设置区本机解锁状态（仅界面隐藏与防误触，不是密码保护）；默认锁定，重启保持。 */
     private val _adultUnlocked = MutableStateFlow(adultSettingsStore.unlocked)
     val adultUnlocked: StateFlow<Boolean> = _adultUnlocked
 
@@ -131,7 +131,7 @@ class AppViewModel(
     private var enforcingAdultLock = false
 
     /**
-     * 幂等收敛：本机未解锁而服务器全局成人开关仍开着时，关闭全局开关。
+     * 幂等收敛：本机未解锁而服务器全局深度内容开关仍开着时，关闭全局开关。
      * 只在未解锁时执行；解锁状态不会自动打开全局开关；不修改逐角色开关与任何数据。
      * 请求失败只提示错误，保留下次重试机会，不把状态当成已关闭。
      */
@@ -145,7 +145,7 @@ class AppViewModel(
                     if (AdultModePolicy.shouldDisableGlobal(_adultUnlocked.value, serverGlobal)) {
                         when (val p = api.patchSettings(nsfwGlobalEnabled = false)) {
                             is ApiResult.Success -> Unit
-                            is ApiResult.Failure -> show("关闭全局成人开关失败：${p.code}: ${p.message}")
+                            is ApiResult.Failure -> show("关闭全局深度内容开关失败：${p.code}: ${p.message}")
                         }
                     }
                 }

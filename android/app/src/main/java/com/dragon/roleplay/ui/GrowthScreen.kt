@@ -2,7 +2,6 @@ package com.dragon.roleplay.ui
 
 import android.content.Context
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,16 +18,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavHostController
-import com.dragon.roleplay.R
 import com.dragon.roleplay.core.ApiResult
+import com.dragon.roleplay.core.GrowthAxisPolicy
 import com.dragon.roleplay.core.AvatarStore
 import com.dragon.roleplay.data.CharacterState
 import com.dragon.roleplay.data.GrowthState
@@ -51,6 +48,22 @@ private val GrowthFields = listOf(
     "habits" to "习惯", "speech_style" to "说话方式", "boundaries" to "底线",
     "relationships" to "关系", "goals" to "目标", "knowledge_limits" to "知识边界",
 )
+
+/** 成长页“与你的关系”标签编辑的纯逻辑（便于 JVM 单测）。 */
+internal object GrowthRelationEdit {
+    private const val MAX_CODE_POINTS = 80
+
+    fun displayLabel(userRelation: String?): String =
+        if (userRelation.isNullOrBlank()) "设置关系" else userRelation
+
+    /** 按 Unicode 码点计数与截断，覆盖 emoji 等补充平面字符，与后端 chars().count() 口径一致。 */
+    fun limitInput(raw: String): String {
+        if (raw.codePointCount(0, raw.length) <= MAX_CODE_POINTS) return raw
+        return raw.substring(0, raw.offsetByCodePoints(0, MAX_CODE_POINTS))
+    }
+
+    fun relationToSave(raw: String): String = limitInput(raw).trim()
+}
 
 @Composable
 fun GrowthScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
@@ -83,11 +96,11 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
     var showDelete by remember { mutableStateOf(false) }
     var showAvatar by rememberSaveable { mutableStateOf(false) }
     var showEvents by remember { mutableStateOf(false) }
-    var relationEditOpen by remember { mutableStateOf(false) }
     var ageEditOpen by remember { mutableStateOf(false) }
     var ageEditText by remember { mutableStateOf("") }
-    var editStage by remember { mutableStateOf("初识") }
-    var editUserRelation by remember { mutableStateOf("") }
+    var relationEditOpen by remember { mutableStateOf(false) }
+    var relationEditText by remember { mutableStateOf("") }
+    var relationSaving by remember { mutableStateOf(false) }
     var heartEditOpen by remember { mutableStateOf(false) }
     var guideEditOpen by remember { mutableStateOf(false) }
     var axisEditKey by remember { mutableStateOf<String?>(null) }
@@ -108,7 +121,7 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
     val trainingAxis = customAxes?.training
     val heartAxis = customAxes?.heart
     val relationAxis = customAxes?.relation
-    val relationCustom = nsfwActive && relationAxis?.custom == true && relationAxis.stages.size == 5
+    val relationCustom = GrowthAxisPolicy.relationCustomActive(relationAxis?.custom == true, relationAxis?.stages?.size ?: 0)
     val relationStagesDisplay = if (relationCustom) relationAxis!!.stages.map { it.name } else StageLabels.relationStages()
     val relationAxisName = if (relationCustom && relationAxis?.name?.isNotBlank() == true) relationAxis.name else StageLabels.RELATION_AXIS
     val relationIdx = (growth?.relationStageIndex ?: 0).coerceIn(0, 4)
@@ -381,18 +394,22 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
                                 Text(charName, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Wx.Text,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                                 Spacer(Modifier.width(6.dp))
-                                Text(g?.userRelation?.takeIf { it.isNotBlank() } ?: "未设置",
+                                Text(GrowthRelationEdit.displayLabel(g?.userRelation),
                                     fontSize = 12.sp, color = Wx.Green, fontWeight = FontWeight.SemiBold,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.widthIn(max = 64.dp))
+                                    modifier = Modifier.widthIn(max = 64.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            relationEditText = g?.userRelation.orEmpty()
+                                            relationEditOpen = true
+                                        }
+                                        .padding(horizontal = 2.dp, vertical = 2.dp))
                                 if (nsfwActive) {
                                     Spacer(Modifier.width(6.dp))
-                                    Image(
-                                        painter = painterResource(R.drawable.ic_18plus_tm_red),
-                                        contentDescription = "成人内容已开启",
-                                        modifier = Modifier.size(40.dp),
-                                        contentScale = ContentScale.Fit,
-                                    )
+                                    // 保持原 40dp 布局占位，内部显示 18dp 豆沙粉双爱心角标（读屏/长按“深度内容已开启”）。
+                                    Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+                                        DoubleHeartBadge(background = Color.White)
+                                    }
                                 }
                             }
                             Text(listOfNotNull(g?.age?.let { "${it} 岁" }, g?.seed?.identity?.takeIf { it.isNotBlank() })
@@ -409,13 +426,9 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
                             Text("当前：$relationDisplay", fontSize = 12.sp, color = Wx.GreenDark, fontWeight = FontWeight.SemiBold)
                         }
                         CompactStageProgress(relationDisplay, relationStagesDisplay, Wx.Green)
-                        Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(g?.userRelation?.takeIf { it.isNotBlank() } ?: "未设置",
-                                fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.weight(1f).basicMarquee(), maxLines = 1)
-                            Text("修改 ›", fontSize = 11.sp, color = Wx.Green, modifier = Modifier.clickable {
-                                editStage = g?.relationStage ?: "初识"; editUserRelation = g?.userRelation.orEmpty(); relationEditOpen = true
-                            })
-                            Text("编辑阶段", fontSize = 11.sp, color = Wx.Green, modifier = Modifier.padding(start = 12.dp).clickable { openAxisEditor("relation") })
+                        Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text("编辑阶段", fontSize = 11.sp, color = Wx.Green, modifier = Modifier.clickable { openAxisEditor("relation") })
                         }
                     }
                     // 相处模式：原本的进度条模式，常驻展开、不折叠
@@ -435,7 +448,7 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
                         }
                     }
                     if (nsfwActive) {
-                        // 攻略进度（成人模式）：原本的进度条模式，常驻展开、不折叠
+                        // 攻略进度（深度内容模式）：原本的进度条模式，常驻展开、不折叠
                         Column(Modifier.fillMaxWidth().padding(top = 10.dp).background(Color.White, RoundedCornerShape(16.dp)).padding(12.dp)) {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                 Text(guideAxisName, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text, modifier = Modifier.weight(1f))
@@ -669,6 +682,55 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
             dismissButton = { TextButton(onClick = { axisEditKey = null }) { Text("取消", color = Wx.Sub) } })
     }
 
+    if (relationEditOpen) {
+        WxAlertDialog(
+            onDismissRequest = { if (!relationSaving) relationEditOpen = false },
+            containerColor = Color.White,
+            title = { Text("设置与你的关系") },
+            text = {
+                Column {
+                    WxTextField(
+                        value = relationEditText,
+                        onValueChange = { relationEditText = GrowthRelationEdit.limitInput(it) },
+                        singleLine = true,
+                        enabled = !relationSaving,
+                        label = { Text("与你的关系（如：恋人、同事）", fontSize = 12.sp) },
+                        modifier = Modifier.widthIn(max = dialogInputWidth("与你的关系（如：恋人、同事）")),
+                    )
+                    Text(
+                        "最多 80 个字符，清空后保存可取消关系标签。",
+                        fontSize = 11.sp, color = Wx.Sub,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !relationSaving, onClick = {
+                    if (relationSaving) return@TextButton
+                    val label = GrowthRelationEdit.relationToSave(relationEditText)
+                    relationSaving = true
+                    scope.launch {
+                        try {
+                            when (val r = vm.api.setUserRelation(cid, label)) {
+                                is ApiResult.Success -> {
+                                    relationEditOpen = false
+                                    vm.show("关系已保存")
+                                    reload()
+                                }
+                                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                            }
+                        } finally {
+                            relationSaving = false
+                        }
+                    }
+                }) { Text(if (relationSaving) "保存中…" else "保存", color = Wx.Green) }
+            },
+            dismissButton = {
+                TextButton(enabled = !relationSaving, onClick = { relationEditOpen = false }) { Text("取消", color = Wx.Sub) }
+            },
+        )
+    }
+
     if (ageEditOpen) {
         WxAlertDialog(
             onDismissRequest = { ageEditOpen = false },
@@ -685,8 +747,8 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
                     )
                     Text(
                         if (ageEditText.toIntOrNull()?.let { it in 1..17 } == true)
-                            "未满 18 岁：只使用非成人内容，成人开关会锁定关闭。"
-                        else "改回 18 岁及以上不会自动打开成人内容，需要你手动开启。",
+                            "未满 18 岁：只使用非深度内容，深度内容开关会锁定关闭。"
+                        else "改回 18 岁及以上不会自动打开深度内容，需要你手动开启。",
                         fontSize = 11.sp, color = Wx.Sub,
                         modifier = Modifier.padding(top = 8.dp),
                     )
@@ -710,64 +772,6 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
             },
             dismissButton = {
                 TextButton(onClick = { ageEditOpen = false }) { Text("取消", color = Wx.Sub) }
-            },
-        )
-    }
-
-    // 手动推进阶段
-    if (relationEditOpen) {
-        WxAlertDialog(
-            onDismissRequest = { relationEditOpen = false },
-            containerColor = Color.White,
-            title = { Text("感情阶段与 $userPersonaName 的关系") },
-            text = {
-                Column {
-                    Text("感情阶段", fontSize = 12.sp, color = Wx.Sub)
-                    Row(
-                        Modifier.fillMaxWidth().padding(top = 6.dp).horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        listOf("初识", "熟悉", "亲近", "信任", "依赖").forEachIndexed { idx, s ->
-                            FilterChip(
-                                selected = editStage == s,
-                                onClick = { editStage = s },
-                                label = { Text(relationStagesDisplay.getOrElse(idx) { StageLabels.relation(s) }, fontSize = 11.sp) },
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    WxTextField(
-                        value = editUserRelation,
-                        onValueChange = { editUserRelation = it.take(80) },
-                        label = { Text("与 $userPersonaName 的关系", fontSize = 12.sp) },
-                        placeholder = { Text("如：同事、邻居、夫妻", fontSize = 12.sp) },
-                        singleLine = true,
-                        modifier = Modifier.widthIn(max = dialogInputWidth("与 $userPersonaName 的关系")),
-                    )
-                    Text("独立于感情阶段，互不联动；会写入提示词，供 AI 理解两人身份。",
-                        fontSize = 10.5.sp, color = Wx.Sub, modifier = Modifier.padding(top = 6.dp))
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val stage = editStage
-                    val relationText = editUserRelation.trim()
-                    scope.launch {
-                        when (val r = vm.api.setRelation(cid, stage, relationText)) {
-                            is ApiResult.Success -> {
-                                val updated = withContext(Dispatchers.Default) { Models.growth(r.body) }
-                                growth = updated
-                                vm.growthCache[cid] = updated
-                                relationEditOpen = false
-                                vm.show("已保存")
-                            }
-                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
-                        }
-                    }
-                }) { Text("保存", color = Wx.Green) }
-            },
-            dismissButton = {
-                TextButton(onClick = { relationEditOpen = false }) { Text("取消", color = Wx.Sub) }
             },
         )
     }

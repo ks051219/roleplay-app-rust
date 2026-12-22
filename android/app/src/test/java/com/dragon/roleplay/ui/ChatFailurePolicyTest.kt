@@ -28,28 +28,47 @@ class ChatFailurePolicyTest {
     @Test
     fun adultContentErrors_showToast_clearPartialAndPlaceholder_notDisconnected() {
         for ((code, message) in listOf(
-            "adult_content_blocked" to "当前仅支持非成人内容，本次回复未采用，请调整话题后重试",
-            "adult_content_disabled" to "当前仅支持非成人内容，成人内容已关闭，请调整消息后重试",
+            "adult_content_blocked" to "当前仅支持非深度内容，本次回复未采用，请调整话题后重试",
+            "adult_content_disabled" to "当前仅支持非深度内容，深度内容已关闭，请调整消息后重试",
         )) {
             val plan = ChatFailurePolicy.planStreamError(code, message)
             assertEquals(message, plan.displayMessage)
             assertFalse(plan.outOfCharacter)
             assertFalse(plan.validationFailure)
-            assertTrue("成人内容错误只走一次 toast", plan.showToast)
-            assertFalse("成人内容错误不再同时写错误条", plan.showErrorBar)
-            assertFalse("成人内容错误不是网络断开，不显示重连", plan.markDisconnected)
-            assertFalse("成人内容错误不保留错误条到重连", ChatFailurePolicy.preserveErrorBarOnReconnect(plan))
+            assertTrue("深度内容错误只走一次 toast", plan.showToast)
+            assertFalse("深度内容错误不再同时写错误条", plan.showErrorBar)
+            assertFalse("深度内容错误不是网络断开，不显示重连", plan.markDisconnected)
+            assertFalse("深度内容错误不保留错误条到重连", ChatFailurePolicy.preserveErrorBarOnReconnect(plan))
             assertTrue(plan.clearBusy)
             assertTrue("必须清掉已流出的 partial", plan.clearPartial)
             assertTrue("必须清掉本地占位，避免把失败内容当成功消息", plan.clearLocalPlaceholder)
             assertTrue("刷新历史对齐服务端（不保存露骨回复）", plan.refreshHistory)
         }
-        assertEquals("当前仅支持非成人内容，本次回复未采用，请调整话题后重试", ChatFailurePolicy.planStreamError("adult_content_blocked", null).displayMessage)
-        assertEquals("当前仅支持非成人内容，成人内容已关闭，请调整消息后重试", ChatFailurePolicy.planStreamError("adult_content_disabled", "  ").displayMessage)
+        assertEquals("当前仅支持非深度内容，本次回复未采用，请调整话题后重试", ChatFailurePolicy.planStreamError("adult_content_blocked", null).displayMessage)
+        assertEquals("当前仅支持非深度内容，深度内容已关闭，请调整消息后重试", ChatFailurePolicy.planStreamError("adult_content_disabled", "  ").displayMessage)
         // 非流式 409 JSON（群聊/重新生成/动作失败）同样走 errorMessage，需得到相同中文兜底。
-        assertEquals("当前仅支持非成人内容，本次回复未采用，请调整话题后重试", ChatFailurePolicy.errorMessage("adult_content_blocked", null))
-        assertEquals("当前仅支持非成人内容，成人内容已关闭，请调整消息后重试", ChatFailurePolicy.errorMessage(" adult_content_disabled ", ""))
+        assertEquals("当前仅支持非深度内容，本次回复未采用，请调整话题后重试", ChatFailurePolicy.errorMessage("adult_content_blocked", null))
+        assertEquals("当前仅支持非深度内容，深度内容已关闭，请调整消息后重试", ChatFailurePolicy.errorMessage(" adult_content_disabled ", ""))
         assertEquals("服务端自定义原因", ChatFailurePolicy.errorMessage("adult_content_blocked", " 服务端自定义原因 "))
+    }
+
+    @Test
+    fun responseTruncated_showsToast_refreshesHistory_notDisconnected() {
+        val message = "回复达到长度上限，内容未写完，请重新生成或调大最大回复长度"
+        val plan = ChatFailurePolicy.planStreamError("response_truncated", message)
+        assertEquals(message, plan.displayMessage)
+        assertFalse(plan.outOfCharacter)
+        assertFalse(plan.validationFailure)
+        assertTrue("截断是内容终态，提示一次 toast", plan.showToast)
+        assertFalse("不得误报断线错误条", plan.showErrorBar)
+        assertFalse("不得置为网络断线或触发自动重连", plan.markDisconnected)
+        assertFalse(ChatFailurePolicy.preserveErrorBarOnReconnect(plan))
+        assertTrue("刷新历史展示服务端保存的 failed 半截并允许重新生成", plan.refreshHistory)
+        assertTrue(plan.clearBusy)
+        assertTrue(plan.clearPartial)
+        assertTrue(plan.clearLocalPlaceholder)
+        assertEquals(ChatFailurePolicy.RESPONSE_TRUNCATED_FALLBACK, ChatFailurePolicy.planStreamError("response_truncated", null).displayMessage)
+        assertEquals(ChatFailurePolicy.RESPONSE_TRUNCATED_FALLBACK, ChatFailurePolicy.errorMessage(" response_truncated ", ""))
     }
 
     @Test

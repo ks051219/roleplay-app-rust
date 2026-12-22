@@ -203,7 +203,7 @@ pub async fn create_character(State(state): State<AppState>, headers: HeaderMap,
     let requested_nsfw = body.get("nsfw_enabled").and_then(Value::as_bool).unwrap_or(false);
     // F4：年龄为空或未满 18 岁都不得开启成人内容，必须先填 18+ 年龄。
     if requested_nsfw && crate::prompt::nsfw_age_locked(age) {
-        return Err(ApiError::new(StatusCode::CONFLICT, "age_restricted", "开启成人内容前需要先为角色填写 18 岁及以上年龄"));
+        return Err(ApiError::new(StatusCode::CONFLICT, "age_restricted", "开启深度内容前需要先为角色填写 18 岁及以上年龄"));
     }
     let nsfw = requested_nsfw;
     let mut seed = normalized_seed(body.get("seed").unwrap_or(&json!({})), age);
@@ -255,7 +255,7 @@ pub async fn patch_character(State(state): State<AppState>, headers: HeaderMap, 
             _ => old_age,
         };
         let nsfw_req = match body.get("nsfw_enabled") {
-            Some(v) if !v.is_null() => Some(v.as_bool().ok_or_else(|| ApiError::validation("nsfw_enabled must be a boolean"))?),
+            Some(v) if !v.is_null() => Some(v.as_bool().ok_or_else(|| ApiError::validation("深度内容开关必须是布尔值"))?),
             _ => None,
         };
         let new_gender = match body.get("gender") {
@@ -263,7 +263,7 @@ pub async fn patch_character(State(state): State<AppState>, headers: HeaderMap, 
             _ => old_gender,
         };
         if nsfw_req == Some(true) && crate::prompt::nsfw_age_locked(new_age) {
-            return Err(ApiError::new(StatusCode::CONFLICT, "age_restricted", "开启成人内容前需要先为角色填写 18 岁及以上年龄"));
+            return Err(ApiError::new(StatusCode::CONFLICT, "age_restricted", "开启深度内容前需要先为角色填写 18 岁及以上年龄"));
         }
         let new_nsfw = if crate::prompt::nsfw_age_locked(new_age) { false }
             else if let Some(v) = nsfw_req { v }
@@ -347,8 +347,8 @@ pub async fn seed_draft(State(state): State<AppState>, headers: HeaderMap, Json(
     if !nsfw_active && (crate::adult_gate::is_explicit_adult_content(&description) || crate::adult_gate::is_explicit_adult_content(&relation)) {
         return Err(crate::adult_gate::adult_content_blocked_error());
     }
+    // 不再由 App 注入非成人提示词：角色初稿仅保留基础系统提示；离线输入/输出硬闸仍保留作非聊天草稿校验。
     let system = seed_draft_system_prompt(gender.as_deref());
-    let system = if nsfw_active { system } else { format!("{system}\n[内容模式]\n{}\n", crate::prompt::non_adult_content_line()?) };
     let user = match gender.as_deref() {
         Some(g) => json!({"description": description, "relation": relation, "gender": g}).to_string(),
         None => json!({"description": description, "relation": relation}).to_string(),
@@ -498,11 +498,11 @@ pub async fn import_tavern_card(
         _ => 25,
     };
     let requested_nsfw = match override_field(overrides, "nsfw_enabled") {
-        Some(v) if !v.is_null() => crate::data_api::parse_flag(v).ok_or_else(|| ApiError::validation("nsfw_enabled must be a boolean"))?,
+        Some(v) if !v.is_null() => crate::data_api::parse_flag(v).ok_or_else(|| ApiError::validation("深度内容开关必须是布尔值"))?,
         _ => false,
     };
     if age < 18 && requested_nsfw {
-        return Err(ApiError::new(StatusCode::CONFLICT, "age_restricted", "Under-18 characters cannot enable adult content"));
+        return Err(ApiError::new(StatusCode::CONFLICT, "age_restricted", "开启深度内容前需要先为角色填写 18 岁及以上年龄"));
     }
     let nsfw = requested_nsfw && age >= 18;
 
@@ -577,8 +577,11 @@ pub async fn import_tavern_card(
     if !desc_rest.trim().is_empty() { card_sections.push(("人物描述（续）", desc_rest)); }
     let scenario = card_text(data, "scenario");
     if !scenario.is_empty() { card_sections.push(("场景", scenario)); }
-    let post_history = card_text(data, "post_history_instructions");
-    if !post_history.is_empty() { card_sections.push(("历史后置指令", post_history)); }
+    // PHI 不再拆进绿灯世界书：导入即去掉 {{original}} 标记（保留其余原文/换行/首尾空白），
+    // 独立保存到 characters.post_history_instructions，由提示词在历史末尾注入。
+    let post_history = crate::prompt::strip_original_macro(
+        data.get("post_history_instructions").and_then(Value::as_str).unwrap_or(""),
+    );
     let system_prompt = card_text(data, "system_prompt");
     if !system_prompt.is_empty() { card_sections.push(("系统提示", system_prompt)); }
     let creator_notes = card_text(data, "creator_notes");
@@ -595,8 +598,8 @@ pub async fn import_tavern_card(
         let id = new_id("chr");
         let now = now_utc();
         tx.execute(
-            "INSERT INTO characters(id,name,gender,created_at,updated_at,age,nsfw_enabled,seed_json) VALUES(?,?,?,?,?,?,?,?)",
-            params![id, name, gender, now, now, Some(age), if nsfw {1} else {0}, seed.to_string()],
+            "INSERT INTO characters(id,name,gender,created_at,updated_at,age,nsfw_enabled,seed_json,post_history_instructions) VALUES(?,?,?,?,?,?,?,?,?)",
+            params![id, name, gender, now, now, Some(age), if nsfw {1} else {0}, seed.to_string(), post_history.clone()],
         )?;
         create_initial_profile(&tx, &id, &seed)?;
 
@@ -665,6 +668,71 @@ pub async fn import_tavern_card(
             "world_entries_disabled": world_disabled,
             "card_set_entries": card_set_count,
         }))
+    }).await?;
+    Ok(Json(value))
+}
+
+const POST_HISTORY_MAX_CHARS: usize = 20000;
+
+fn post_history_json(conn: &Connection, cid: &str) -> Result<Value, ApiError> {
+    let (age, phi): (Option<i64>, String) = conn.query_row(
+        "SELECT age, COALESCE(post_history_instructions,'') FROM characters WHERE id=?",
+        params![cid], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "character_not_found", "Character not found"))?;
+    Ok(json!({
+        "character_id": cid,
+        // 已有角色可能存过 {{original}} 宏；GET/PATCH 响应统一去掉标记，不修改其余原文和换行。
+        "post_history_instructions": crate::prompt::strip_original_macro(&phi),
+        "age": age,
+        "locked": crate::prompt::nsfw_age_locked(age),
+        "max_chars": POST_HISTORY_MAX_CHARS,
+    }))
+}
+
+pub async fn get_post_history(
+    State(state): State<AppState>, headers: HeaderMap, AxumPath(cid): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = require_auth(&headers, &state)?;
+    let value = db_task(&state, move |conn| {
+        let age: Option<i64> = conn.query_row("SELECT age FROM characters WHERE id=?", params![cid], |r| r.get(0))
+            .optional()?.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "character_not_found", "Character not found"))?;
+        if crate::prompt::nsfw_age_locked(age) {
+            return Err(ApiError::new(StatusCode::CONFLICT, "age_restricted", "未满 18 岁或未填写年龄，不能读取或编辑角色卡后置指令"));
+        }
+        post_history_json(&conn, &cid)
+    }).await?;
+    Ok(Json(value))
+}
+
+pub async fn patch_post_history(
+    State(state): State<AppState>, headers: HeaderMap, AxumPath(cid): AxumPath<String>,
+    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = require_auth(&headers, &state)?;
+    let body = body.map_err(|e| ApiError::validation(e.body_text()))?.0;
+    let obj = body.as_object().ok_or_else(|| ApiError::validation("body must be an object"))?;
+    for key in obj.keys() {
+        if key != "post_history_instructions" {
+            return Err(ApiError::validation(format!("unknown field: {key}")));
+        }
+    }
+    let raw_phi = obj.get("post_history_instructions")
+        .ok_or_else(|| ApiError::validation("post_history_instructions is required"))?
+        .as_str().ok_or_else(|| ApiError::validation("post_history_instructions must be a string"))?
+        .to_string();
+    let phi = crate::prompt::strip_original_macro(&raw_phi);
+    if phi.chars().count() > POST_HISTORY_MAX_CHARS {
+        return Err(ApiError::validation(format!("post_history_instructions 不能超过 {POST_HISTORY_MAX_CHARS} 字")));
+    }
+    let value = db_task(&state, move |conn| {
+        let age: Option<i64> = conn.query_row("SELECT age FROM characters WHERE id=?", params![cid], |r| r.get(0))
+            .optional()?.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "character_not_found", "Character not found"))?;
+        if crate::prompt::nsfw_age_locked(age) {
+            return Err(ApiError::new(StatusCode::CONFLICT, "age_restricted", "未满 18 岁或未填写年龄，不能编辑角色卡后置指令"));
+        }
+        // 仅更新 PHI 独立字段，不改角色其它字段、世界书或聊天记录；空串表示清空。
+        conn.execute("UPDATE characters SET post_history_instructions=? WHERE id=?", params![phi, cid])?;
+        post_history_json(&conn, &cid)
     }).await?;
     Ok(Json(value))
 }
@@ -1096,6 +1164,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn import_tavern_card_under_18_nsfw_rejected_with_neutral_chinese_message() {
+        let db = TempDb::new();
+        let state = db.state();
+        let headers = auth_headers(&state);
+        let err = import_tavern_card(
+            State(state.clone()), headers,
+            import_body(json!({"card": {"name": "未成年角色"}, "gender": "女", "overrides": {"age": 17, "nsfw_enabled": true}})),
+        ).await.unwrap_err();
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "age_restricted");
+        assert_eq!(err.message, "开启深度内容前需要先为角色填写 18 岁及以上年龄");
+        assert!(!err.message.contains("Under-18") && !err.message.contains("adult"), "用户可见错误不得残留英文旧词");
+    }
+
+    #[tokio::test]
     async fn import_tavern_card_stores_and_returns_male_gender() {
         let db = TempDb::new();
         let state = db.state();
@@ -1300,7 +1383,7 @@ mod tests {
         let requests = seen.lock().unwrap().clone();
         assert_eq!(requests.len(), 1, "初稿生成应调用一次上游");
         let messages = requests[0]["messages"].as_array().unwrap();
-        assert!(messages[0]["content"].as_str().unwrap().contains("禁止任何露骨性描写"), "关闭态初稿 system 应含非成人指令");
+        assert!(!messages[0]["content"].as_str().unwrap().contains("禁止任何露骨性描写") && !messages[0]["content"].as_str().unwrap().contains("仅非成人内容"), "角色初稿不再注入 App 非成人提示词");
         let prompt = messages[1]["content"].as_str().unwrap();
         assert!(!prompt.contains("脱光衣服") && !prompt.contains("做爱"), "初稿提示词不应包含露骨内容");
         let chars: i64 = db.conn().query_row("SELECT COUNT(*) FROM characters", [], |r| r.get(0)).unwrap();
@@ -1308,7 +1391,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn seed_draft_returns_normal_seed_with_non_adult_instruction_when_closed() {
+    async fn seed_draft_returns_normal_seed_without_app_non_adult_instruction() {
         let _lock = crate::chat::PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let db = TempDb::new();
         let state = db.state();
@@ -1322,7 +1405,238 @@ mod tests {
         let requests = seen.lock().unwrap().clone();
         assert_eq!(requests.len(), 1);
         let system = requests[0]["messages"][0]["content"].as_str().unwrap();
-        assert!(system.contains("禁止任何露骨性描写"), "角色初稿默认关闭态应使用配置化非成人指令");
+        assert!(!system.contains("禁止任何露骨性描写") && !system.contains("仅非成人内容"), "角色初稿默认不注入 App 非成人指令");
+    }
+
+
+    #[tokio::test]
+    async fn import_tavern_card_keeps_post_history_instructions_out_of_worldbook() {
+        let db = TempDb::new();
+        let state = db.state();
+        let headers = auth_headers(&state);
+        let phi = " \n【后置硬规则】\n不得忘记；{{original}}  \n";
+        let Json(imported) = import_tavern_card(State(state.clone()), headers.clone(), import_body(json!({
+            "gender": "女",
+            "card": {"name": "后置卡测试", "description": "普通描述", "post_history_instructions": phi}
+        }))).await.unwrap();
+        let cid = imported["character_id"].as_str().unwrap().to_string();
+        let conn = db.conn();
+        let stored: String = conn.query_row("SELECT post_history_instructions FROM characters WHERE id=?", rusqlite::params![cid], |r| r.get(0)).unwrap();
+        assert_eq!(stored, " \n【后置硬规则】\n不得忘记；  \n", "导入去掉 {{{{original}}}} 标记，其余原文/换行/首尾空白不 trim");
+        let legacy_entries: i64 = conn.query_row("SELECT COUNT(*) FROM world_entries WHERE character_id=? AND comment='角色卡设定 · 历史后置指令'", rusqlite::params![cid], |r| r.get(0)).unwrap();
+        assert_eq!(legacy_entries, 0, "新导入不再生成历史后置指令绿灯世界书条目");
+    }
+
+    #[tokio::test]
+    async fn post_history_get_strips_original_macro_for_existing_character_and_preserves_other_text() {
+        let db = TempDb::new();
+        let state = db.state();
+        let headers = auth_headers(&state);
+        {
+            let conn = db.conn();
+            conn.execute(
+                "INSERT INTO characters(id,name,gender,created_at,updated_at,age,nsfw_enabled,post_history_instructions) \
+                 VALUES('c-old-phi','旧角色','女','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',25,1,?)",
+                rusqlite::params!["{{original}}\n第一行\n第二行 {{ original }} 尾{{unknown}}"],
+            ).unwrap();
+        }
+        let Json(view) = get_post_history(State(state.clone()), headers.clone(), AxumPath("c-old-phi".into())).await.unwrap();
+        let phi = view["post_history_instructions"].as_str().unwrap();
+        assert!(!phi.to_lowercase().contains("{{original}}") && !phi.to_lowercase().contains("{{ original }}"));
+        assert!(phi.contains("\n第一行\n第二行") && phi.ends_with(" 尾{{unknown}}"), "其余正文、换行和未知宏必须保留: {phi:?}");
+        let Json(patched) = patch_post_history(State(state.clone()), headers.clone(), AxumPath("c-old-phi".into()), Ok(Json(json!({"post_history_instructions": "  新行{{ORIGINAL}}\n第二行  "})))).await.unwrap();
+        assert_eq!(patched["post_history_instructions"].as_str(), Some("  新行\n第二行  "));
+        let stored: String = db.conn().query_row("SELECT post_history_instructions FROM characters WHERE id='c-old-phi'", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, "  新行\n第二行  ");
+    }
+
+    #[tokio::test]
+    async fn imported_character_can_update_user_relation_and_relation_axis() {
+        let db = TempDb::new();
+        let state = db.state();
+        let headers = auth_headers(&state);
+        let Json(imported) = import_tavern_card(State(state.clone()), headers.clone(), import_body(json!({
+            "gender": "女",
+            "card": {"name": "导入关系测试", "description": "普通导入卡"}
+        }))).await.unwrap();
+        let cid = imported["character_id"].as_str().unwrap().to_string();
+        let before = crate::growth_api::growth_view(&db.conn(), &cid).unwrap();
+        assert_eq!(before["user_relation"].as_str(), Some(""), "导入卡初始 user_relation 为空");
+        assert_eq!(before["nsfw_active"].as_bool(), Some(false), "导入卡默认不开启深度内容");
+        let Json(relation) = crate::growth_api::set_relation(
+            State(state.clone()), headers.clone(), AxumPath(cid.clone()),
+            Ok(Json(json!({"stage": "熟悉", "user_relation": " 搭档 "}))),
+        ).await.unwrap();
+        assert_eq!(relation["user_relation"].as_str(), Some("搭档"));
+        assert_eq!(relation["relation_stage"].as_str(), Some("熟悉"));
+        let after = crate::growth_api::growth_view(&db.conn(), &cid).unwrap();
+        assert_eq!(after["user_relation"].as_str(), Some("搭档"), "保存后重新读取关系应保留");
+        assert_eq!(after["relation_stage"].as_str(), Some("熟悉"));
+        let mut axes = after["growth_axes"].clone();
+        axes["relation"]["custom"] = json!(true);
+        axes["relation"]["name"] = json!("导入卡感情轴");
+        let Json(saved_axes) = crate::growth_api::set_growth_axes(
+            State(state.clone()), headers.clone(), AxumPath(cid.clone()), Json(json!({"axes": axes})),
+        ).await.unwrap();
+        assert_eq!(saved_axes["axes"]["relation"]["name"].as_str(), Some("导入卡感情轴"));
+        let axes_reloaded = crate::growth_api::growth_view(&db.conn(), &cid).unwrap();
+        assert_eq!(axes_reloaded["growth_axes"]["relation"]["custom"].as_bool(), Some(true));
+        assert_eq!(axes_reloaded["user_relation"].as_str(), Some("搭档"), "保存自定义轴不应覆盖 user_relation");
+    }
+
+    #[tokio::test]
+    async fn legacy_post_history_split_entries_migrate_idempotently() {
+        let db = TempDb::new();
+        let conn = db.conn();
+        conn.execute("INSERT INTO characters(id,name) VALUES('c1','旧卡')", []).unwrap();
+        conn.execute("INSERT INTO characters(id,name) VALUES('c2','已重建卡')", []).unwrap();
+        conn.execute("UPDATE characters SET post_history_instructions='已存在的新PHI' WHERE id='c2'", []).unwrap();
+        for (id, uid, content) in [
+            ("we-1", "cardset_001", "第一条后置规则"),
+            ("we-2", "cardset_002", "第二条后置规则"),
+            ("we-3", "cardset_003", "第三条后置规则"),
+        ] {
+            conn.execute(
+                "INSERT INTO world_entries(id,character_id,uid,keys_json,content,constant,disabled,position,scan_depth,comment,created_at,updated_at) VALUES(?,'c1',?,'[\"旧卡\"]',?,0,0,100,4,'角色卡设定 · 历史后置指令','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
+                rusqlite::params![id, uid, content],
+            ).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO world_entries(id,character_id,uid,keys_json,content,constant,disabled,position,scan_depth,comment,created_at,updated_at) VALUES('we-other','c1','cardset_004','[\"旧卡\"]','其它世界书内容',0,0,100,4,'普通世界书','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO world_entries(id,character_id,uid,keys_json,content,constant,disabled,position,scan_depth,comment,created_at,updated_at) VALUES('we-c2-old','c2','cardset_001','[\"已重建卡\"]','旧拆分残留',0,0,100,4,'角色卡设定 · 历史后置指令','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
+            [],
+        ).unwrap();
+        // 长行硬切块（上一块恰好 800 字）应直接相连，后续普通块再补换行。
+        conn.execute("INSERT INTO characters(id,name) VALUES('c3','长行卡')", []).unwrap();
+        let long_chunk = "甲".repeat(800);
+        for (id, uid, content) in [("we-long-1", "cardset_001", long_chunk.as_str()), ("we-long-2", "cardset_002", "乙乙"), ("we-long-3", "cardset_003", "丙")] {
+            conn.execute(
+                "INSERT INTO world_entries(id,character_id,uid,keys_json,content,constant,disabled,position,scan_depth,comment,created_at,updated_at) VALUES(?,'c3',?,'[\"长行卡\"]',?,0,0,100,4,'角色卡设定 · 历史后置指令','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
+                rusqlite::params![id, uid, content],
+            ).unwrap();
+        }
+        // TempDb::new 已跑过一次 init_db 并写入迁移标记；这里已插入旧块，再清掉标记（模拟旧库尚未迁移），重新 init_db 触发首次迁移。
+        conn.execute("DELETE FROM app_settings WHERE key='migration_legacy_post_history_v1'", []).unwrap();
+        drop(conn);
+        crate::init_db(&db.path).unwrap();
+        let conn = db.conn();
+        let phi: String = conn.query_row("SELECT post_history_instructions FROM characters WHERE id='c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(phi, "第一条后置规则\n第二条后置规则\n第三条后置规则", "普通旧块按行边界启发式补回换行，不 trim 块内原文");
+        let disabled_legacy: i64 = conn.query_row("SELECT COUNT(*) FROM world_entries WHERE character_id='c1' AND comment='角色卡设定 · 历史后置指令' AND disabled=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(disabled_legacy, 3, "旧历史后置指令条目全部禁用");
+        let (other_disabled, other_content): (i64, String) = conn.query_row("SELECT disabled, content FROM world_entries WHERE id='we-other'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(other_disabled, 0, "其它世界书不受影响");
+        assert_eq!(other_content, "其它世界书内容");
+        let c2_phi: String = conn.query_row("SELECT post_history_instructions FROM characters WHERE id='c2'", [], |r| r.get(0)).unwrap();
+        assert_eq!(c2_phi, "已存在的新PHI", "已有新字段不被旧块覆盖");
+        let c2_disabled: i64 = conn.query_row("SELECT disabled FROM world_entries WHERE id='we-c2-old'", [], |r| r.get(0)).unwrap();
+        assert_eq!(c2_disabled, 1, "已有新字段时旧块仅禁用去重");
+        let long_phi: String = conn.query_row("SELECT post_history_instructions FROM characters WHERE id='c3'", [], |r| r.get(0)).unwrap();
+        assert_eq!(long_phi, format!("{long_chunk}乙乙\n丙"), "800 字硬切块直接相连，下一普通块补换行");
+        // 二次执行幂等：字段与禁用状态不变，不重复拼接。
+        drop(conn);
+        crate::init_db(&db.path).unwrap();
+        let conn = db.conn();
+        let phi_again: String = conn.query_row("SELECT post_history_instructions FROM characters WHERE id='c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(phi_again, phi, "重复迁移不重复拼接");
+        let still_disabled: i64 = conn.query_row("SELECT COUNT(*) FROM world_entries WHERE character_id='c1' AND comment='角色卡设定 · 历史后置指令' AND disabled=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(still_disabled, 3);
+        let marker: String = conn.query_row("SELECT value FROM app_settings WHERE key='migration_legacy_post_history_v1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(marker, "1", "一次性迁移标记应写入");
+        // 用户清空 PHI 后再次 init_db：一次性迁移不再执行，不能从旧块回填。
+        conn.execute("UPDATE characters SET post_history_instructions='' WHERE id='c1'", []).unwrap();
+        drop(conn);
+        crate::init_db(&db.path).unwrap();
+        let conn = db.conn();
+        let cleared: String = conn.query_row("SELECT post_history_instructions FROM characters WHERE id='c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(cleared, "", "迁移标记生效后清空 PHI 必须保持为空");
+    }
+
+
+    #[tokio::test]
+    async fn post_history_api_auth_age_lock_update_clear_length_and_prompt_injection() {
+        let db = TempDb::new();
+        let state = db.state();
+        let headers = auth_headers(&state);
+        {
+            let conn = db.conn();
+            conn.execute("INSERT INTO characters(id,name,created_at,updated_at) VALUES('c-null','无年龄','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+            conn.execute("INSERT INTO characters(id,name,created_at,updated_at,age,nsfw_enabled,post_history_instructions) VALUES('c-minor','未成年','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',17,1,'未成年旧PHI')", []).unwrap();
+            conn.execute("INSERT INTO characters(id,name,gender,created_at,updated_at,age,nsfw_enabled,post_history_instructions) VALUES('c-adult','成年','女','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',25,1,'成年旧PHI')", []).unwrap();
+            conn.execute("INSERT INTO world_entries(id,character_id,uid,keys_json,content,constant,disabled,position,scan_depth,comment,created_at,updated_at) VALUES('we-keep','c-adult','u1','[\"阿\"]','世界书不动',0,0,100,4,'','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+            conn.execute("INSERT INTO chats(id,character_id,title,kind,created_at,updated_at) VALUES('chat-keep','c-adult','普通','normal','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+            conn.execute("INSERT INTO messages(id,chat_id,character_id,role,content,turn_id,created_at) VALUES('m-keep','chat-keep','c-adult','user','聊天记录不动','t1','2026-01-01T00:00:00.000Z')", []).unwrap();
+        }
+        // 认证必须。
+        let unauth = get_post_history(State(state.clone()), HeaderMap::new(), AxumPath("c-adult".into())).await;
+        assert!(unauth.is_err(), "未认证读取 PHI 应失败");
+        let unauth_patch = patch_post_history(State(state.clone()), HeaderMap::new(), AxumPath("c-adult".into()), Ok(Json(json!({"post_history_instructions": "x"})))).await;
+        assert!(unauth_patch.is_err(), "未认证修改 PHI 应失败");
+
+        // GET：成年可编辑 locked=false；未填年龄/未成年 locked=true。
+        let Json(adult_view) = get_post_history(State(state.clone()), headers.clone(), AxumPath("c-adult".into())).await.unwrap();
+        assert_eq!(adult_view["post_history_instructions"].as_str(), Some("成年旧PHI"));
+        assert_eq!(adult_view["locked"].as_bool(), Some(false));
+        assert_eq!(adult_view["max_chars"].as_i64(), Some(20000));
+        for cid in ["c-null", "c-minor"] {
+            let err = get_post_history(State(state.clone()), headers.clone(), AxumPath(cid.into())).await.unwrap_err();
+            assert_eq!(err.status, StatusCode::CONFLICT, "case {cid} GET 应拒绝");
+            assert_eq!(err.code, "age_restricted", "case {cid}");
+            assert!(!err.message.contains("未成年旧PHI") && !err.message.contains("成年旧PHI"), "拒绝响应不得泄露 PHI: {}", err.message);
+        }
+        // PATCH：未填年龄/未成年拒绝，数据库旧 PHI 不变。
+        for cid in ["c-null", "c-minor"] {
+            let err = patch_post_history(State(state.clone()), headers.clone(), AxumPath(cid.into()), Ok(Json(json!({"post_history_instructions": "不应写入"})))).await.unwrap_err();
+            assert_eq!(err.status, StatusCode::CONFLICT, "case {cid}");
+            assert_eq!(err.code, "age_restricted", "case {cid}");
+        }
+        let conn = db.conn();
+        let minor_phi: String = conn.query_row("SELECT post_history_instructions FROM characters WHERE id='c-minor'", [], |r| r.get(0)).unwrap();
+        assert_eq!(minor_phi, "未成年旧PHI", "锁定角色 PHI 不得被修改");
+
+        // PATCH：保存时去掉 {{original}} 标记，保留首尾空白/多行/其它正文，只改 PHI 不改其它字段/世界书/聊天。
+        let new_phi = "  新PHI第一行\n新PHI第二行；{{original}}  \n";
+        let expected_phi = "  新PHI第一行\n新PHI第二行；  \n";
+        let Json(saved) = patch_post_history(State(state.clone()), headers.clone(), AxumPath("c-adult".into()), Ok(Json(json!({"post_history_instructions": new_phi})))).await.unwrap();
+        assert_eq!(saved["post_history_instructions"].as_str(), Some(expected_phi));
+        assert_eq!(saved["locked"].as_bool(), Some(false));
+        let conn = db.conn();
+        let (stored, name, age, nsfw): (String, String, Option<i64>, i64) = conn.query_row("SELECT post_history_instructions,name,age,nsfw_enabled FROM characters WHERE id='c-adult'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
+        assert_eq!(stored, expected_phi);
+        assert_eq!((name.as_str(), age, nsfw), ("成年", Some(25), 1), "只改 PHI 字段");
+        let world_count: i64 = conn.query_row("SELECT COUNT(*) FROM world_entries WHERE character_id='c-adult' AND content='世界书不动'", [], |r| r.get(0)).unwrap();
+        assert_eq!(world_count, 1, "世界书不受影响");
+        let msg_count: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE chat_id='chat-keep' AND content='聊天记录不动'", [], |r| r.get(0)).unwrap();
+        assert_eq!(msg_count, 1, "聊天记录不受影响");
+
+        // 更新后提示词：小剧场成人+破甲 standard 注入新 PHI；破甲 off 不注入；普通聊天不注入。
+        conn.execute("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES('nsfw_global_enabled','1','2026-01-01T00:00:00.000Z')", []).unwrap();
+        conn.execute("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES('nsfw_jailbreak_mode','standard','2026-01-01T00:00:00.000Z')", []).unwrap();
+        conn.execute("INSERT INTO chats(id,character_id,title,kind,theater_status,created_at,updated_at) VALUES('theater-phi-edit','c-adult','小剧场','theater','active','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+        let all_prompt = |msgs: &[Value]| msgs.iter().filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n");
+        let (theater_msgs, _) = crate::prompt::build_messages_with_effective_budget(&conn, "c-adult", Some("theater-phi-edit"), "你好", &[], "story", false, "off", Some(8000), Some(500), &[]).unwrap();
+        assert!(all_prompt(&theater_msgs).contains("新PHI第一行\n新PHI第二行"), "小剧场成人+破甲非 off 应使用编辑后的新 PHI");
+        assert!(!all_prompt(&theater_msgs).contains("成年旧PHI"));
+        conn.execute("UPDATE app_settings SET value='off' WHERE key='nsfw_jailbreak_mode'", []).unwrap();
+        let (theater_off, _) = crate::prompt::build_messages_with_effective_budget(&conn, "c-adult", Some("theater-phi-edit"), "你好", &[], "story", false, "off", Some(8000), Some(500), &[]).unwrap();
+        assert!(!all_prompt(&theater_off).contains("新PHI第一行"), "破甲 off 不注入 PHI");
+        conn.execute("UPDATE app_settings SET value='standard' WHERE key='nsfw_jailbreak_mode'", []).unwrap();
+        let (normal_msgs, _) = crate::prompt::build_messages_with_effective_budget(&conn, "c-adult", Some("chat-keep"), "你好", &[], "chat", false, "off", Some(8000), Some(500), &[]).unwrap();
+        assert!(!all_prompt(&normal_msgs).contains("新PHI第一行"), "普通聊天不注入 PHI");
+
+        // 空串清空；超长/未知字段/非字符串校验。
+        let Json(cleared) = patch_post_history(State(state.clone()), headers.clone(), AxumPath("c-adult".into()), Ok(Json(json!({"post_history_instructions": ""})))).await.unwrap();
+        assert_eq!(cleared["post_history_instructions"].as_str(), Some(""), "空串应清空");
+        let too_long = "长".repeat(20001);
+        let err = patch_post_history(State(state.clone()), headers.clone(), AxumPath("c-adult".into()), Ok(Json(json!({"post_history_instructions": too_long})))).await.unwrap_err();
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY, "超长应校验失败");
+        let err = patch_post_history(State(state.clone()), headers.clone(), AxumPath("c-adult".into()), Ok(Json(json!({"post_history_instructions": 123})))).await.unwrap_err();
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY, "非字符串应校验失败");
+        let err = patch_post_history(State(state.clone()), headers.clone(), AxumPath("c-adult".into()), Ok(Json(json!({"post_history_instructions": "x", "name": "改别的"})))).await.unwrap_err();
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY, "禁止借 PHI 接口改其它字段");
     }
 
 }

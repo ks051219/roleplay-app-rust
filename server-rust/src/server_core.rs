@@ -177,6 +177,96 @@ pub(crate) fn open_conn(path: &Path) -> Result<Connection, ApiError> {
 /// E4：当前数据库结构版本，与 schema.sql 末尾的 PRAGMA user_version 保持一致。
 pub(crate) const SCHEMA_VERSION: i64 = 1;
 
+/// 一次性迁移旧版导入把角色卡 post_history_instructions 拆分成的绿灯世界书块：
+/// - 用 app_settings 独立迁移标记（`migration_legacy_post_history_v1`）保证只执行一次；
+///   标记写入后不再运行，因此用户之后清空 PHI 不会被旧块回填；
+/// - 只处理未禁用（disabled=0）的旧块：按 character_id、world_entries.uid、created_at、id 顺序拼接旧块原文
+///   （不 trim 块内文本；上一块长度==800 视为长行硬切直接相连，否则按旧拆分的行边界补一个换行）；
+///   仅当新字段为空时写入；
+/// - 这些旧块统一 disabled=1，不删除/不改动其它世界书条目；UPDATE 失败返回错误并回滚（不写标记、不吞错）。
+/// 注意：旧拆分逻辑已经丢弃行间空行/缩进，并把超长行按 800 字硬切；旧块边界无法逐字恢复，自动拼回只能尽量保真，
+/// 需要逐字原文的旧角色请重新导入原角色卡（新导入直接保存原文）。
+const POST_HISTORY_MIGRATION_KEY: &str = "migration_legacy_post_history_v1";
+
+fn migrate_legacy_post_history(conn: &Connection) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| format!("post_history migration tx failed: {e}"))?;
+    // 极旧库没有 world_entries 表：直接跳过，不写迁移标记、不兼容建任何表（app_settings 也不补建）。
+    let has_world_entries: Option<i64> = tx.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='world_entries'", [], |r| r.get(0),
+    ).optional().map_err(|e| format!("post_history migration check failed: {e}"))?;
+    if has_world_entries.is_none() {
+        tx.commit().map_err(|e| format!("post_history migration commit failed: {e}"))?;
+        return Ok(());
+    }
+    // 迁移标记存放在既有 app_settings；若极旧库没有该表，不兼容建表，直接跳过（不写标记）。
+    let has_app_settings: Option<i64> = tx.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_settings'", [], |r| r.get(0),
+    ).optional().map_err(|e| format!("post_history migration check failed: {e}"))?;
+    if has_app_settings.is_none() {
+        tx.commit().map_err(|e| format!("post_history migration commit failed: {e}"))?;
+        return Ok(());
+    }
+    let done: Option<String> = tx.query_row("SELECT value FROM app_settings WHERE key=?", params![POST_HISTORY_MIGRATION_KEY], |r| r.get(0))
+        .optional().map_err(|e| format!("post_history migration marker read failed: {e}"))?;
+    if done.as_deref() == Some("1") {
+        tx.commit().map_err(|e| format!("post_history migration commit failed: {e}"))?;
+        return Ok(());
+    }
+    if has_world_entries.is_some() {
+        // init_db 已保证 comment 列存在；这里再确认一次，缺列时直接报错而不是静默跳过。
+        let has_comment: bool = {
+            let mut found = false;
+            if let Ok(mut st) = tx.prepare("PRAGMA table_info(world_entries)") {
+                if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(1)) {
+                    for name in rows.flatten() { if name == "comment" { found = true; } }
+                }
+            }
+            found
+        };
+        if !has_comment { return Err("post_history migration failed: world_entries.comment column missing".to_string()); }
+        let cids: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT DISTINCT character_id FROM world_entries WHERE comment='角色卡设定 · 历史后置指令' AND disabled=0 ORDER BY character_id ASC")
+                .map_err(|e| format!("post_history migration scan failed: {e}"))?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| format!("post_history migration scan failed: {e}"))?;
+            rows.flatten().collect()
+        };
+        for cid in cids {
+            let entries: Vec<(String, String)> = {
+                let mut stmt = tx.prepare("SELECT id, content FROM world_entries WHERE character_id=? AND comment='角色卡设定 · 历史后置指令' AND disabled=0 ORDER BY uid ASC, created_at ASC, id ASC")
+                    .map_err(|e| format!("post_history migration read failed: {e}"))?;
+                let rows = stmt.query_map(params![cid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(|e| format!("post_history migration read failed: {e}"))?;
+                rows.flatten().collect()
+            };
+            if entries.is_empty() { continue; }
+            // 按旧 split_card_set_chunks 行为做换行启发式：上一块长度==800 多为长行硬切，直接连接；
+            // 否则旧块多结束于行边界，补回换行。块内原文不 trim；空行/缩进及 800 字断行仍无法逐字保证。
+            let mut joined = String::new();
+            for (i, (_, c)) in entries.iter().enumerate() {
+                if i > 0 {
+                    let prev_len = entries[i - 1].1.chars().count();
+                    if prev_len != 800 { joined.push('\n'); }
+                }
+                joined.push_str(c);
+            }
+            let current: String = tx.query_row("SELECT COALESCE(post_history_instructions,'') FROM characters WHERE id=?", params![cid], |r| r.get(0))
+                .optional().map_err(|e| format!("post_history migration character read failed: {e}"))?.unwrap_or_default();
+            if current.trim().is_empty() && !joined.trim().is_empty() {
+                tx.execute("UPDATE characters SET post_history_instructions=? WHERE id=?", params![joined, cid])
+                    .map_err(|e| format!("post_history migration write failed: {e}"))?;
+            }
+            for (wid, _) in &entries {
+                tx.execute("UPDATE world_entries SET disabled=1 WHERE id=? AND disabled=0", params![wid])
+                    .map_err(|e| format!("post_history migration disable failed: {e}"))?;
+            }
+        }
+    }
+    tx.execute("INSERT INTO app_settings(key,value,updated_at) VALUES(?, '1', strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(key) DO UPDATE SET value='1', updated_at=excluded.updated_at", params![POST_HISTORY_MIGRATION_KEY])
+        .map_err(|e| format!("post_history migration marker write failed: {e}"))?;
+    tx.commit().map_err(|e| format!("post_history migration commit failed: {e}"))?;
+    Ok(())
+}
+
 pub(crate) fn init_db(path: &Path) -> Result<(), String> {
     let conn = open_conn(path).map_err(|e| format!("{}", e.message))?;
     let initialized: Option<i64> = conn
@@ -202,6 +292,8 @@ pub(crate) fn init_db(path: &Path) -> Result<(), String> {
     }
     let _ = conn.execute("ALTER TABLE characters ADD COLUMN gender TEXT NOT NULL DEFAULT '女'", []);
     let _ = conn.execute("ALTER TABLE characters ADD COLUMN heart_defense_stage TEXT NOT NULL DEFAULT '戒备'", []);
+    // 角色卡后置指令独立字段（旧库平滑补列）；旧版导入拆分的「角色卡设定 · 历史后置指令」绿灯条目由下方幂等迁移收拢。
+    let _ = conn.execute("ALTER TABLE characters ADD COLUMN post_history_instructions TEXT NOT NULL DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE character_diaries ADD COLUMN auto_generated INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE character_diaries ADD COLUMN diary_day TEXT NOT NULL DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE character_states ADD COLUMN emotion TEXT NOT NULL DEFAULT ''", []);
@@ -221,6 +313,8 @@ pub(crate) fn init_db(path: &Path) -> Result<(), String> {
     let _ = conn.execute("ALTER TABLE chats ADD COLUMN theater_stage TEXT NOT NULL DEFAULT '试探'", []);
     let _ = conn.execute("ALTER TABLE chats ADD COLUMN theater_status TEXT NOT NULL DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE chats ADD COLUMN ended_at TEXT", []);
+    // 小剧场回顾类型：新记录写 short（简短事件标签），旧长原文摘要保持 '' 视为 legacy。
+    let _ = conn.execute("ALTER TABLE theater_recaps ADD COLUMN recap_kind TEXT NOT NULL DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE world_entries ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0 CHECK (disabled IN (0, 1))", []);
     let _ = conn.execute("ALTER TABLE world_entries ADD COLUMN keysecondary_json TEXT NOT NULL DEFAULT '[]'", []);
     let _ = conn.execute("ALTER TABLE world_entries ADD COLUMN selective INTEGER NOT NULL DEFAULT 0 CHECK (selective IN (0, 1))", []);
@@ -230,6 +324,8 @@ pub(crate) fn init_db(path: &Path) -> Result<(), String> {
     let _ = conn.execute("ALTER TABLE world_entries ADD COLUMN insert_position INTEGER NOT NULL DEFAULT 0 CHECK (insert_position BETWEEN 0 AND 7)", []);
     let _ = conn.execute("ALTER TABLE world_entries ADD COLUMN group_name TEXT NOT NULL DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE world_entries ADD COLUMN group_weight INTEGER NOT NULL DEFAULT 100 CHECK (group_weight BETWEEN 1 AND 10000)", []);
+    // 极旧库可能缺 comment 列：兼容补列，避免迁移与提示词世界书查询因缺列失效。
+    let _ = conn.execute("ALTER TABLE world_entries ADD COLUMN comment TEXT NOT NULL DEFAULT ''", []);
     // v1（C9）：用户主动遗忘标记 + 提醒类型；旧库通过兼容 ALTER 补齐，已有数据全部保留（默认 memory / 未遗忘）。
     let _ = conn.execute("ALTER TABLE memories ADD COLUMN forgotten_at TEXT", []);
     let _ = conn.execute("ALTER TABLE memories ADD COLUMN kind TEXT NOT NULL DEFAULT 'memory' CHECK (kind IN ('memory', 'reminder'))", []);
@@ -252,13 +348,36 @@ pub(crate) fn init_db(path: &Path) -> Result<(), String> {
         CREATE TABLE IF NOT EXISTS character_relations(id TEXT PRIMARY KEY, character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE, target_character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE, target_name TEXT NOT NULL DEFAULT '', relation_type TEXT NOT NULL DEFAULT '认识', familiarity REAL NOT NULL DEFAULT 0, trust REAL NOT NULL DEFAULT 0, closeness REAL NOT NULL DEFAULT 0, tension REAL NOT NULL DEFAULT 0, summary TEXT NOT NULL DEFAULT '', last_event_at TEXT, last_source_message_id TEXT, updated_at TEXT NOT NULL, UNIQUE(character_id,target_character_id));
         CREATE TABLE IF NOT EXISTS character_relation_events(id TEXT PRIMARY KEY, character_id TEXT NOT NULL, target_character_id TEXT NOT NULL, target_name TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'update', relation_type TEXT NOT NULL DEFAULT '', familiarity REAL, trust REAL, closeness REAL, tension REAL, summary TEXT NOT NULL DEFAULT '', source_message_id TEXT, created_at TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_relation_events_char ON character_relation_events(character_id, created_at DESC);
-        CREATE TABLE IF NOT EXISTS theater_recaps(id TEXT PRIMARY KEY, character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE, chat_id TEXT NOT NULL, content TEXT NOT NULL, ended_at TEXT NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS theater_recaps(id TEXT PRIMARY KEY, character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE, chat_id TEXT NOT NULL, content TEXT NOT NULL, ended_at TEXT NOT NULL, created_at TEXT NOT NULL, recap_kind TEXT NOT NULL DEFAULT '');
         CREATE INDEX IF NOT EXISTS idx_theater_recaps_char ON theater_recaps(character_id, ended_at DESC);
         CREATE TABLE IF NOT EXISTS character_openings(id TEXT PRIMARY KEY, character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE RESTRICT, title TEXT NOT NULL DEFAULT '', content TEXT NOT NULL CHECK(length(trim(content))>0), sort_order INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'manual', created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
         CREATE INDEX IF NOT EXISTS idx_character_openings_char ON character_openings(character_id, sort_order, created_at);
         CREATE TABLE IF NOT EXISTS character_examples(id TEXT PRIMARY KEY, character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE RESTRICT, title TEXT NOT NULL DEFAULT '', content TEXT NOT NULL CHECK(length(trim(content))>0), sort_order INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, source TEXT NOT NULL DEFAULT 'manual', created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
         CREATE INDEX IF NOT EXISTS idx_character_examples_char ON character_examples(character_id, sort_order, created_at);
     ").map_err(|e| format!("group schema migration failed: {e}"))?;
+    // 旧库兼容：同一 chat 可能已有历史重复 short 回顾（旧版未建唯一索引）；创建唯一索引前幂等保留最新一条 short，
+    // 其余降级为 legacy recap_kind='' 保留原文与历史，不删除任何回顾数据。
+    conn.execute(
+        r#"UPDATE theater_recaps SET recap_kind='' WHERE recap_kind='short' AND EXISTS (
+             SELECT 1 FROM theater_recaps r2 WHERE r2.chat_id=theater_recaps.chat_id AND r2.recap_kind='short' AND (
+                 r2.ended_at > theater_recaps.ended_at
+                 OR (r2.ended_at = theater_recaps.ended_at AND r2.created_at > theater_recaps.created_at)
+                 OR (r2.ended_at = theater_recaps.ended_at AND r2.created_at = theater_recaps.created_at AND r2.id > theater_recaps.id)))"#,
+        [],
+    ).map_err(|e| format!("cleanup duplicate theater short recaps failed: {e}"))?;
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_theater_recaps_short_chat_unique ON theater_recaps(chat_id) WHERE recap_kind='short'", [])
+        .map_err(|e| format!("create theater recaps unique index failed: {e}"))?;
+    // 幂等迁移旧小剧场标题前缀：“亲密剧场 · …” → “小剧场 · …”，不以前缀开头的其它标题保持原样。
+    // 极简旧库可能没有 chats 表：安全跳过、不建表、不写标记、不报错。
+    let has_chats: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='chats')", [], |r| r.get(0),
+    ).map_err(|e| format!("migrate legacy theater titles check failed: {e}"))?;
+    if has_chats != 0 {
+        conn.execute(
+            "UPDATE chats SET title = '小剧场' || substr(title, 5) WHERE kind = 'theater' AND (title = '亲密剧场' OR title LIKE '亲密剧场 · %')",
+            [],
+        ).map_err(|e| format!("migrate legacy theater titles failed: {e}"))?;
+    }
     // v1（C9）：视图统一排除用户已遗忘的记忆与提醒（提醒只在 L4 固定注入）；旧库视图在此重建为最新定义。
     conn.execute_batch(
         "DROP VIEW IF EXISTS v_memories_active;
@@ -270,6 +389,34 @@ pub(crate) fn init_db(path: &Path) -> Result<(), String> {
          SELECT * FROM memories
          WHERE status <> 'deprecated' AND forgotten_at IS NULL AND kind = 'memory';"
     ).map_err(|e| format!("memories view migration failed: {e}"))?;
+    migrate_legacy_post_history(&conn)?;
+    // 极旧库若没有 world_entries 表，init_db 按当前结构补建空表（不写 PHI 迁移标记），保证后续世界书查询可用。
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS world_entries (
+          id           TEXT PRIMARY KEY,
+          character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE RESTRICT,
+          uid          TEXT NOT NULL CHECK (length(trim(uid)) BETWEEN 1 AND 64),
+          keys_json    TEXT NOT NULL DEFAULT '[]',
+          content      TEXT NOT NULL CHECK (length(trim(content)) > 0),
+          constant     INTEGER NOT NULL DEFAULT 0 CHECK (constant IN (0, 1)),
+          disabled     INTEGER NOT NULL DEFAULT 0 CHECK (disabled IN (0, 1)),
+          position     INTEGER NOT NULL DEFAULT 100 CHECK (position BETWEEN -100000 AND 100000),
+          scan_depth   INTEGER NOT NULL DEFAULT 4 CHECK (scan_depth BETWEEN 1 AND 50),
+          comment      TEXT NOT NULL DEFAULT '',
+          raw_json     TEXT,
+          created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+          updated_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+          keysecondary_json TEXT NOT NULL DEFAULT '[]',
+          selective         INTEGER NOT NULL DEFAULT 0 CHECK (selective IN (0, 1)),
+          selective_logic   INTEGER NOT NULL DEFAULT 0 CHECK (selective_logic BETWEEN 0 AND 3),
+          probability       INTEGER NOT NULL DEFAULT 100 CHECK (probability BETWEEN 0 AND 100),
+          insert_depth      INTEGER NOT NULL DEFAULT 4 CHECK (insert_depth BETWEEN 0 AND 100),
+          insert_position   INTEGER NOT NULL DEFAULT 0 CHECK (insert_position BETWEEN 0 AND 7),
+          group_name        TEXT NOT NULL DEFAULT '',
+          group_weight      INTEGER NOT NULL DEFAULT 100 CHECK (group_weight BETWEEN 1 AND 10000),
+          UNIQUE (character_id, uid)
+        );"
+    ).map_err(|e| format!("world_entries schema migration failed: {e}"))?;
     if current_version < SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
             .map_err(|e| format!("write schema version failed: {e}"))?;
@@ -512,12 +659,18 @@ pub(crate) fn character_json(conn: &Connection, id: String, name: String, create
         params![id],
         |row| row.get(0),
     ).optional().unwrap_or(None);
+    let (age, nsfw_enabled): (Option<i64>, i64) = conn
+        .query_row("SELECT age, COALESCE(nsfw_enabled,0) FROM characters WHERE id = ?", params![id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap_or((None, 0));
     json!({
         "id": id,
         "name": name,
         "gender": gender,
         "created_at": created_at,
         "updated_at": updated_at,
+        "age": age,
+        "nsfw_enabled": nsfw_enabled != 0,
+        "nsfw_locked": crate::prompt::nsfw_age_locked(age),
         "unread": unread,
         "last_proactive_id": last_id,
         "has_chat": has_chat,
@@ -999,6 +1152,7 @@ pub(crate) fn app(state: AppState) -> Router {
         .route("/api/characters/seed-draft", post(character_api::seed_draft))
         .route("/api/characters/import", post(character_api::import_tavern_card))
         .route("/api/characters/:character_id/chat", delete(character_api::clear_chat))
+        .route("/api/characters/:character_id/post-history", get(character_api::get_post_history).patch(character_api::patch_post_history))
         .route("/api/auth/change-password", post(character_api::change_password))
         .route("/api/characters/:character_id/world-entries", get(data_api::list_world_entries).post(data_api::create_world_entry))
         .route("/api/characters/:character_id/world-entries/preview", post(data_api::preview_world_entries))
@@ -1691,4 +1845,78 @@ mod tests {
         let view_count: i64 = conn.query_row("SELECT COUNT(*) FROM v_memories_active WHERE id='m1'", [], |r| r.get(0)).unwrap();
         assert_eq!(view_count, 1);
     }
+
+    #[test]
+    fn init_db_demotes_duplicate_short_recaps_and_keeps_latest() {
+        let dir = std::env::temp_dir().join(format!("roleplay_dup_short_recap_{}", random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dup.db");
+        init_db(&path).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DROP INDEX idx_theater_recaps_short_chat_unique;
+                 INSERT INTO characters(id,name,seed_json,created_at,updated_at) VALUES('c1','角色','{}','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z');
+                 INSERT INTO chats(id,character_id,title,kind,created_at,updated_at) VALUES('th1','c1','小剧场','theater','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z');
+                 INSERT INTO theater_recaps(id,character_id,chat_id,content,ended_at,created_at,recap_kind) VALUES('r-old1','c1','th1','旧短回顾1','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z','short');
+                 INSERT INTO theater_recaps(id,character_id,chat_id,content,ended_at,created_at,recap_kind) VALUES('r-old2','c1','th1','旧短回顾2','2026-01-02T00:00:00.000Z','2026-01-02T00:00:00.000Z','short');
+                 INSERT INTO theater_recaps(id,character_id,chat_id,content,ended_at,created_at,recap_kind) VALUES('r-latest','c1','th1','最新短回顾','2026-01-03T00:00:00.000Z','2026-01-03T00:00:00.000Z','short');
+                 INSERT INTO theater_recaps(id,character_id,chat_id,content,ended_at,created_at,recap_kind) VALUES('r-legacy','c1','th1','旧长回顾保留','2026-01-01T12:00:00.000Z','2026-01-01T12:00:00.000Z','');",
+            ).unwrap();
+        }
+        init_db(&path).expect("旧库存在重复 short 时 init_db 必须成功（先降级旧记录再建唯一索引）");
+        let conn = Connection::open(&path).unwrap();
+        let shorts: i64 = conn.query_row("SELECT COUNT(*) FROM theater_recaps WHERE chat_id='th1' AND recap_kind='short'", [], |r| r.get(0)).unwrap();
+        assert_eq!(shorts, 1, "每个 chat 只保留一条 short");
+        let latest: String = conn.query_row("SELECT content FROM theater_recaps WHERE chat_id='th1' AND recap_kind='short'", [], |r| r.get(0)).unwrap();
+        assert_eq!(latest, "最新短回顾", "保留 ended_at/created_at/id 排序最新的 short");
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM theater_recaps WHERE chat_id='th1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(total, 4, "所有回顾行保留，仅降级 recap_kind，不删除历史");
+        let demoted: i64 = conn.query_row("SELECT COUNT(*) FROM theater_recaps WHERE chat_id='th1' AND recap_kind=''", [], |r| r.get(0)).unwrap();
+        assert_eq!(demoted, 3, "两条重复 short 降级为 legacy，原长回顾保持 legacy");
+        let old_content: String = conn.query_row("SELECT content FROM theater_recaps WHERE id='r-old1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(old_content, "旧短回顾1", "降级保留原文");
+        let legacy_keep: String = conn.query_row("SELECT content FROM theater_recaps WHERE id='r-legacy'", [], |r| r.get(0)).unwrap();
+        assert_eq!(legacy_keep, "旧长回顾保留");
+        let idx: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_theater_recaps_short_chat_unique'", [], |r| r.get(0)).unwrap();
+        assert_eq!(idx, 1, "清理后唯一索引成功创建");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn init_db_renames_legacy_intimate_theater_title_prefix_idempotently() {
+        let dir = std::env::temp_dir().join(format!("roleplay_legacy_title_{}", random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("title.db");
+        init_db(&path).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute("INSERT INTO characters(id,name,seed_json,created_at,updated_at) VALUES('c1','角色','{}','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+            conn.execute("INSERT INTO chats(id,character_id,title,kind,created_at,updated_at) VALUES('t1','c1','亲密剧场 · 驯服','theater','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+            conn.execute("INSERT INTO chats(id,character_id,title,kind,created_at,updated_at) VALUES('t2','c1','亲密剧场 · 默契','theater','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+            conn.execute("INSERT INTO chats(id,character_id,title,kind,created_at,updated_at) VALUES('t3','c1','亲密剧场','theater','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+            conn.execute("INSERT INTO chats(id,character_id,title,kind,created_at,updated_at) VALUES('t4','c1','普通聊天','normal','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+            conn.execute("INSERT INTO chats(id,character_id,title,kind,created_at,updated_at) VALUES('t5','c1','我的亲密剧场日记','normal','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+            conn.execute("INSERT INTO chats(id,character_id,title,kind,created_at,updated_at) VALUES('t6','c1','亲密剧场日记','normal','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+            conn.execute("INSERT INTO chats(id,character_id,title,kind,created_at,updated_at) VALUES('t7','c1','亲密剧场','normal','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+            conn.execute("INSERT INTO chats(id,character_id,title,kind,created_at,updated_at) VALUES('t8','c1','亲密剧场 · 普通笔记','normal','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+        }
+        init_db(&path).unwrap();
+        init_db(&path).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        let title = |id: &str| -> String { conn.query_row("SELECT title FROM chats WHERE id=?", rusqlite::params![id], |r| r.get(0)).unwrap() };
+        assert_eq!(title("t1"), "小剧场 · 驯服");
+        assert_eq!(title("t2"), "小剧场 · 默契");
+        assert_eq!(title("t3"), "小剧场");
+        assert_eq!(title("t4"), "普通聊天", "其它标题保持原样");
+        assert_eq!(title("t5"), "我的亲密剧场日记", "非前缀出现的词不替换");
+        assert_eq!(title("t6"), "亲密剧场日记", "normal 聊天以亲密剧场开头的标题不得改写");
+        assert_eq!(title("t7"), "亲密剧场", "normal 聊天的亲密剧场标题不得改写");
+        assert_eq!(title("t8"), "亲密剧场 · 普通笔记", "normal 聊天的亲密剧场前缀标题不得改写");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

@@ -27,8 +27,10 @@ internal object ChatFailurePolicy {
     const val OUT_OF_CHARACTER_FALLBACK = "回复偏离角色，可长按重新生成"
     const val ADULT_CONTENT_BLOCKED_CODE = "adult_content_blocked"
     const val ADULT_CONTENT_DISABLED_CODE = "adult_content_disabled"
-    const val ADULT_CONTENT_BLOCKED_FALLBACK = "当前仅支持非成人内容，本次回复未采用，请调整话题后重试"
-    const val ADULT_CONTENT_DISABLED_FALLBACK = "当前仅支持非成人内容，成人内容已关闭，请调整消息后重试"
+    const val RESPONSE_TRUNCATED_CODE = "response_truncated"
+    const val ADULT_CONTENT_BLOCKED_FALLBACK = "当前仅支持非深度内容，本次回复未采用，请调整话题后重试"
+    const val ADULT_CONTENT_DISABLED_FALLBACK = "当前仅支持非深度内容，深度内容已关闭，请调整消息后重试"
+    const val RESPONSE_TRUNCATED_FALLBACK = "回复达到长度上限，内容未写完，请重新生成或调大最大回复长度"
     private val VALIDATION_CODES = setOf(
         "validation_error",
         "generation_budget_invalid",
@@ -41,10 +43,11 @@ internal object ChatFailurePolicy {
         val text = message?.trim().orEmpty()
         if (text.isNotEmpty()) return text
         val cleanedCode = code.trim()
-        // 成人内容错误：服务端 message 缺省时给固定中文兜底，SSE 与 409 JSON（群聊/重新生成/动作失败）路径共用。
+        // 深度内容错误：服务端 message 缺省时给固定中文兜底，SSE 与 409 JSON（群聊/重新生成/动作失败）路径共用。
         return when (cleanedCode) {
             ADULT_CONTENT_BLOCKED_CODE -> ADULT_CONTENT_BLOCKED_FALLBACK
             ADULT_CONTENT_DISABLED_CODE -> ADULT_CONTENT_DISABLED_FALLBACK
+            RESPONSE_TRUNCATED_CODE -> RESPONSE_TRUNCATED_FALLBACK
             "" -> "请求失败"
             else -> "请求失败：$cleanedCode"
         }
@@ -79,7 +82,7 @@ internal object ChatFailurePolicy {
                 clearPartial = true,
                 clearLocalPlaceholder = true,
             )
-            cleanedCode == ADULT_CONTENT_BLOCKED_CODE || cleanedCode == ADULT_CONTENT_DISABLED_CODE -> ChatStreamErrorPlan(
+            cleanedCode == ADULT_CONTENT_BLOCKED_CODE || cleanedCode == ADULT_CONTENT_DISABLED_CODE || cleanedCode == RESPONSE_TRUNCATED_CODE -> ChatStreamErrorPlan(
                 displayMessage = errorMessage(cleanedCode, message),
                 outOfCharacter = false,
                 validationFailure = false,

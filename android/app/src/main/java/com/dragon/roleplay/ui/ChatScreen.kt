@@ -1,10 +1,10 @@
 package com.dragon.roleplay.ui
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,10 +24,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -37,8 +35,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavHostController
-import com.dragon.roleplay.R
 import com.dragon.roleplay.core.ApiResult
+import com.dragon.roleplay.core.TheaterSessionPolicy
 import com.dragon.roleplay.data.DirectorNote
 import com.dragon.roleplay.data.Message
 import com.dragon.roleplay.data.Models
@@ -148,19 +146,20 @@ fun ChatScreen(
     val readOnly = oldWindow || stageEnded
     val growth by chat.growth.collectAsState()
     val nsfwActive = growth?.nsfwActive == true
+    // 深度内容只在小剧场：普通聊天即使角色深度内容开关开启也不显示任何双爱心角标、亲密入口、控件或背景。
+    val adultTheaterActive = theaterSessionId != null && nsfwActive
     var input by remember(cid) { mutableStateOf("") }
     var mode by remember(cid, startSessionId) { mutableStateOf(if (startSessionId != null) "story" else "chat") } // 普通聊天固定 chat；舞台内为 story
-    var intimate by remember(cid, startSessionId) { mutableStateOf(startSessionId != null) }
+    var intimate by remember(cid, startSessionId) { mutableStateOf(false) }
     var afterglow by remember(cid) { mutableStateOf(false) }
     var hideIntimate by remember(cid) { mutableStateOf(false) }
     var optionsOn by remember(cid) { mutableStateOf(false) }
     var stageLoading by remember(cid) { mutableStateOf(false) }
     var openingOptions by remember(cid) { mutableStateOf<List<Opening>?>(null) }
     var hookMode by remember(cid) { mutableStateOf("auto") }
-    var autoIntimate by remember(cid) { mutableStateOf<Boolean?>(null) }
-    var settingsLoaded by remember(cid) { mutableStateOf(false) }
-    var intimatePrompt by remember(cid) { mutableStateOf(false) }
     var autoHandledMsg by remember(cid) { mutableStateOf<String?>(null) }
+    var activeTheater by remember(cid) { mutableStateOf<com.dragon.roleplay.data.TheaterSession?>(null) }
+    var showExitTheaterDialog by remember(cid) { mutableStateOf(false) }
     var trainOn by remember(cid) { mutableStateOf(true) }
     val trainingActive = trainOn
     val charName = remember(cid) { vm.characterName(cid) }
@@ -222,12 +221,11 @@ fun ChatScreen(
         }
     } else emptyList()
     // LazyColumn 头部条件：滚动定位与列表本身共用同一组布尔值，避免头部计数偏移。
-    val showHidePlaceholder = intimate && hideIntimate
-    val showAfterglowCard = afterglow
-    val showStorySceneHeader = mode == "story" && latestSceneRendered.isNotBlank() && !intimate
+    val showHidePlaceholder = adultTheaterActive && intimate && hideIntimate
+    val showAfterglowCard = adultTheaterActive && afterglow
+    val showStorySceneHeader = mode == "story" && latestSceneRendered.isNotBlank() &&
+        !intimate && !TheaterSessionPolicy.shouldAutoIntimate(theaterSessionId, growth != null, nsfwActive)
     val showChatSceneHeader = mode == "chat" && latestSceneRendered.isNotBlank()
-    val showEnterIntimate = mode == "story" && nsfwActive && !intimate && !afterglow && theaterSessionId == null
-    val showIntimatePrompt = intimatePrompt && mode == "story" && nsfwActive && !intimate && theaterSessionId == null
     val showStageLoading = stageLoading
     var userPersona by remember(cid) { mutableStateOf<UserPersona?>(null) }
     var personaPicker by remember { mutableStateOf(false) }
@@ -255,28 +253,30 @@ fun ChatScreen(
 
     fun enterTheater(sid: String) {
         theaterSessionId = sid
-        mode = "story"; intimate = true; afterglow = false; hideIntimate = false; intimatePrompt = false; optionsOn = true
+        mode = "story"
+        intimate = TheaterSessionPolicy.shouldAutoIntimate(sid, growth != null, nsfwActive)
+        afterglow = false; hideIntimate = false; optionsOn = true
         vm.setChatMode(cid, "story")
-        vm.show("已进入舞台")
+        vm.show("已进入小剧场")
     }
 
-    suspend fun createTheaterNow(openingId: String?) {
-        when (val r = vm.api.createTheaterSession(cid, "默契", openingId)) {
+    suspend fun createTheaterNow(openingId: String?, openingContent: String? = null) {
+        when (val r = vm.api.createTheaterSession(cid, "默契", openingId, openingContent)) {
             is ApiResult.Success -> {
                 val obj = runCatching { JSONObject(r.body) }.getOrNull()
                 val sid = obj?.optString("id").orEmpty()
                 if (sid.isBlank()) {
-                    vm.show("进入舞台失败：未返回舞台场次")
+                    vm.show("进入小剧场失败：未返回小剧场场次")
                     return
                 }
                 val adjusted = obj?.optBoolean("style_adjusted", false) == true
                 val adjustedMsg = obj?.optString("style_adjusted_message").orEmpty().trim()
                 enterTheater(sid)
                 if (adjusted || adjustedMsg.isNotEmpty()) {
-                    vm.show(adjustedMsg.ifBlank { "舞台风格已根据当前设置自动调整。" })
+                    vm.show(adjustedMsg.ifBlank { "小剧场风格已根据当前设置自动调整。" })
                 }
             }
-            is ApiResult.Failure -> vm.show("进入舞台失败：${r.message.ifBlank { r.code }}")
+            is ApiResult.Failure -> vm.show("进入小剧场失败：${r.message.ifBlank { r.code }}")
         }
     }
 
@@ -319,17 +319,6 @@ fun ChatScreen(
         vm.ensureQuickReplies(cid)
         refreshPersona()
         scope.launch {
-            try {
-                when (val r = vm.api.settings()) {
-                    is ApiResult.Success -> {
-                        val body = r.body
-                        autoIntimate = withContext(Dispatchers.Default) { Models.appSettings(body).autoIntimate }
-                    }
-                    is ApiResult.Failure -> Unit
-                }
-            } finally {
-                settingsLoaded = true
-            }
             if (vm.api.markProactiveRead(cid) is ApiResult.Success) vm.invalidateCharacters()
         }
     }
@@ -450,17 +439,39 @@ fun ChatScreen(
         if (mode != targetMode) mode = targetMode
     }
     LaunchedEffect(mode) { vm.setChatMode(cid, mode) }
-    LaunchedEffect(nsfwActive) {
-        if (!nsfwActive && theaterSessionId == null) {
-            intimate = false; afterglow = false; hideIntimate = false
-            optionsOn = false; hookMode = "auto"; intimatePrompt = false
+    // B：进入小剧场且成人可用时直接进入亲密；成长状态尚未加载（growth==null）的短暂 false 不重置 intimate，
+    // 避免恢复中的小剧场被竞态打回非亲密。只有明确离开小剧场或成人状态确定关闭时才重置。
+    LaunchedEffect(theaterSessionId, growth, adultTheaterActive) {
+        when {
+            theaterSessionId == null -> {
+                intimate = false; afterglow = false; hideIntimate = false
+                optionsOn = false; hookMode = "auto"
+            }
+            growth == null -> Unit
+            TheaterSessionPolicy.shouldAutoIntimate(theaterSessionId, true, nsfwActive) -> {
+                if (!afterglow) intimate = true
+            }
+            TheaterSessionPolicy.shouldResetIntimate(theaterSessionId != null, true, nsfwActive) -> {
+                intimate = false; afterglow = false; hideIntimate = false
+                optionsOn = false; hookMode = "auto"
+            }
         }
     }
     LaunchedEffect(theaterSessionId) {
         if (theaterSessionId != null) optionsOn = true
     }
-    LaunchedEffect(lastAssistant?.id, mode, settingsLoaded, nsfwActive, autoIntimate) {
-        if (!settingsLoaded || !nsfwActive || mode != "story" || theaterSessionId != null) return@LaunchedEffect
+    LaunchedEffect(cid, theaterSessionId) {
+        if (theaterSessionId != null) {
+            activeTheater = null
+            return@LaunchedEffect
+        }
+        when (val r = vm.api.theaterSessions(cid)) {
+            is ApiResult.Success -> activeTheater = TheaterSessionPolicy.activeSession(Models.theaterSessions(r.body))
+            is ApiResult.Failure -> activeTheater = null
+        }
+    }
+    LaunchedEffect(lastAssistant?.id, mode, adultTheaterActive) {
+        if (!adultTheaterActive || mode != "story" || theaterSessionId == null) return@LaunchedEffect
         val last = lastAssistant ?: return@LaunchedEffect
         val st = last.structured
         if (st?.afterglow == true && intimate && last.id != autoHandledMsg) {
@@ -469,12 +480,7 @@ fun ChatScreen(
         }
         if (st?.intimate == true && !intimate && !afterglow && last.id != autoHandledMsg) {
             autoHandledMsg = last.id
-            if (autoIntimate == true) {
-                intimate = true; afterglow = false; hideIntimate = false
-                optionsOn = false; hookMode = "off"
-            } else {
-                intimatePrompt = true
-            }
+            intimate = true; afterglow = false; optionsOn = false; hookMode = "off"
         }
     }
     // 生命周期按 chat 实例绑定：cid/舞台 session 变化或离开页面时显式关闭旧 ViewModel，
@@ -487,7 +493,7 @@ fun ChatScreen(
     val inputHint = when {
         stageEnded -> ChatWindowPolicy.STAGE_ENDED_HINT
         oldWindow -> ChatWindowPolicy.OLD_WINDOW_HINT
-        intimate -> if (nsfwActive) "写下你的动作或台词…" else "写下台词或旁白…"
+        intimate -> if (adultTheaterActive) "写下你的动作或台词…" else "写下台词或旁白…"
         mode == "story" -> "写下台词或旁白…"
         else -> "发消息…"
     }
@@ -505,14 +511,14 @@ fun ChatScreen(
             vm.show(ChatWindowPolicy.GENERATING_HINT)
             return
         }
-        val effectiveMode = when {
-            !nsfwActive -> if (mode == "story") "story" else "chat"
-            afterglow -> "afterglow"
-            intimate -> "intimate"
-            mode == "story" -> "story"
-            else -> "chat"
-        }
-        val storyControlsAllowed = nsfwActive || theaterSessionId != null
+        // 深度内容只允许在小剧场：普通聊天固定 chat/story；小剧场成人可用时直接发送 intimate（余韵用 afterglow）。
+        val effectiveMode = TheaterSessionPolicy.effectiveSendMode(
+            theaterSessionId = theaterSessionId,
+            nsfwActive = nsfwActive,
+            afterglow = afterglow,
+            mode = mode,
+        )
+        val storyControlsAllowed = adultTheaterActive
         val useOptions = theaterSessionId != null && mode == "story" && !afterglow && optionsOn
         val useHook = if (storyControlsAllowed && mode == "story" && !afterglow) hookMode else "off"
         autoFollow = true
@@ -568,7 +574,7 @@ fun ChatScreen(
                     vm.directorNoteStore.clear(sid)
                     directorNotes.clear()
                     theaterSessionId = null
-                    mode = "chat"; intimate = false; afterglow = false; hideIntimate = false; intimatePrompt = false; optionsOn = false
+                    mode = "chat"; intimate = false; afterglow = false; hideIntimate = false; optionsOn = false
                     vm.setChatMode(cid, "chat")
                     if (startSessionId != null) {
                         nav.navigate(Routes.chat(cid)) {
@@ -576,14 +582,51 @@ fun ChatScreen(
                             launchSingleTop = true
                         }
                     }
-                    vm.show("已结束舞台，回到普通聊天")
+                    vm.show("已结束小剧场，回到普通聊天")
                 }
                 is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
             }
         }
     }
 
-    Column(Modifier.fillMaxSize().background(if (intimate && nsfwActive) Color(0xFFFFF7F0) else Wx.Bg)) {
+    // 退出小剧场动作（顶栏‹、系统返回、余韵卡“回到普通聊天”）统一先弹二选一；
+    // “暂时离开”不调用结束接口、不写结束回顾、不清导演备注，只退出界面；只读/已结束小剧场直接返回。
+    fun requestExitTheater() {
+        if (theaterSessionId == null) { nav.popBackStack(); return }
+        if (TheaterSessionPolicy.shouldShowExitDialog(true, readOnly)) {
+            showExitTheaterDialog = true
+        } else {
+            nav.popBackStack()
+        }
+    }
+
+    fun leaveTheaterTemporarily() {
+        val sid = theaterSessionId ?: return
+        when (TheaterSessionPolicy.temporaryLeaveAction(startSessionId)) {
+            TheaterSessionPolicy.TemporaryLeaveAction.NAVIGATE_NORMAL_CHAT -> {
+                // 独立舞台路由进入：回普通聊天并清掉舞台路由；不调用结束接口。
+                nav.navigate(Routes.chat(cid)) {
+                    popUpTo(Routes.STAGE_CHAT) { inclusive = true }
+                    launchSingleTop = true
+                }
+            }
+            TheaterSessionPolicy.TemporaryLeaveAction.RESET_LOCAL_SESSION -> {
+                // 同一 ChatScreen 内进入：仅切回普通 chat 模式；原小剧场 active 会话/消息/导演备注保留。
+                if (sid.isNotBlank()) {
+                    mode = "chat"; intimate = false; afterglow = false; hideIntimate = false; optionsOn = false
+                    theaterSessionId = null
+                    vm.setChatMode(cid, "chat")
+                    vm.show("已暂时离开小剧场，可在普通聊天页继续小剧场")
+                }
+            }
+        }
+    }
+
+    BackHandler(enabled = theaterSessionId != null && !readOnly && !showExitTheaterDialog) {
+        showExitTheaterDialog = true
+    }
+
+    Column(Modifier.fillMaxSize().background(if (intimate && adultTheaterActive) Color(0xFFFFF7F0) else Wx.Bg)) {
         // 顶栏：底层左右操作行 + 普通聊天独立居中标题层（舞台标题紧跟返回键）。
         BoxWithConstraints(
             Modifier.fillMaxWidth().background(Wx.Bg).padding(horizontal = 6.dp, vertical = 6.dp),
@@ -591,15 +634,15 @@ fun ChatScreen(
             // 普通聊天与右侧操作组等宽的安全边距：左/右各让出同样的宽度，保证标题真正居中且不压住按钮。
             // 右侧普通模式可能包含 遮挡(36) + 退出亲密(52) + 更多(40)；非亲密仅更多(40)。
             val normalSideInset =
-                (if (intimate && nsfwActive) 36.dp else 0.dp) + (if (intimate) 52.dp else 0.dp) + 40.dp
+                (if (intimate && adultTheaterActive) 36.dp else 0.dp) + (if (intimate) 52.dp else 0.dp) + 40.dp
             val normalTitleMaxWidth = (maxWidth - normalSideInset * 2)
-                .coerceAtLeast(if (nsfwActive) 24.dp else 0.dp)
+                .coerceAtLeast(if (adultTheaterActive) 24.dp else 0.dp)
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { nav.popBackStack() }, contentPadding = PaddingValues(0.dp), modifier = Modifier.width(40.dp)) {
+                TextButton(onClick = { requestExitTheater() }, contentPadding = PaddingValues(0.dp), modifier = Modifier.width(40.dp)) {
                     Text("‹", fontSize = 20.sp, color = Wx.Text)
                 }
                 if (theaterSessionId != null) {
-                    // 舞台聊天：角色名紧跟返回键，名字后跟 18+ 图标；生成中在名字下方左对齐。
+                    // 舞台聊天：角色名紧跟返回键，名字后跟双爱心角标（18×18dp 占位）；生成中在名字下方左对齐。
                     Column(Modifier.weight(1f).padding(start = 2.dp, end = 4.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
@@ -607,14 +650,9 @@ fun ChatScreen(
                                 color = Wx.Text, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false),
                             )
-                            if (nsfwActive) {
-                                Spacer(Modifier.width(4.dp))
-                                Image(
-                                    painter = painterResource(R.drawable.ic_18plus_tm_red),
-                                    contentDescription = "成人内容已开启",
-                                    modifier = Modifier.size(20.dp),
-                                    contentScale = ContentScale.Fit,
-                                )
+                            if (adultTheaterActive) {
+                                Spacer(Modifier.width(5.dp))
+                                DoubleHeartBadge()
                             }
                         }
                         if (busy) {
@@ -630,9 +668,9 @@ fun ChatScreen(
                 if (theaterSessionId != null) {
                     Text("剧情", fontSize = 11.sp, color = Wx.Green, modifier = Modifier.padding(horizontal = 6.dp))
                 }
-                if (intimate || theaterSessionId != null) {
+                if ((adultTheaterActive && intimate) || theaterSessionId != null) {
                     val normalBar = theaterSessionId == null
-                    if (intimate && nsfwActive) {
+                    if (intimate && adultTheaterActive) {
                         TextButton(
                             onClick = { hideIntimate = !hideIntimate },
                             contentPadding = if (normalBar) PaddingValues(0.dp) else PaddingValues(4.dp),
@@ -650,7 +688,7 @@ fun ChatScreen(
                         contentPadding = if (normalBar) PaddingValues(0.dp) else PaddingValues(4.dp),
                         modifier = if (normalBar) Modifier.width(52.dp) else Modifier,
                     ) {
-                        Text(if (theaterSessionId != null) "结束舞台" else "退出亲密", fontSize = 11.sp, color = Wx.Text)
+                        Text(if (theaterSessionId != null) "结束小剧场" else "退出亲密", fontSize = 11.sp, color = Wx.Text)
                     }
                 }
             Box {
@@ -662,13 +700,14 @@ fun ChatScreen(
                     DropdownMenuItem(text = { Text("成长") }, onClick = {
                         moreOpen = false; nav.navigate(Routes.growth(cid))
                     })
-                    DropdownMenuItem(text = { Text("舞台") }, enabled = !readOnly, onClick = {
+                    DropdownMenuItem(text = { Text(TheaterSessionPolicy.moreMenuLabel(theaterSessionId != null)) }, enabled = theaterSessionId != null || !readOnly, onClick = {
                         moreOpen = false
                         if (theaterSessionId != null) {
-                            endStage()
+                            // 小剧场内“聊天”与返回键一致：先弹退出选择弹窗（结束/暂时离开/取消）。
+                            requestExitTheater()
                         } else if (!stageLoading) {
                             stageLoading = true
-                            vm.show("正在检查舞台…")
+                            vm.show("正在检查小剧场…")
                             scope.launch {
                                 try {
                                     // 1) 有进行中的舞台就直接恢复
@@ -679,17 +718,14 @@ fun ChatScreen(
                                         }
                                         is ApiResult.Failure -> { vm.show("${list.code}: ${list.message}"); return@launch }
                                     }
-                                    // 2) 没有进行中的舞台：先看这个角色的开场白库
+                                    // 2) 没有进行中的舞台：读取开场白库（即使 0 条也弹出选择器：可自己写或让 AI 现编）
                                     when (val r = vm.api.openings(cid)) {
                                         is ApiResult.Success -> {
-                                            val list = Models.openings(r.body)
-                                            if (list.isNotEmpty()) { openingOptions = list; return@launch }
+                                            openingOptions = Models.openings(r.body)
+                                            return@launch
                                         }
                                         is ApiResult.Failure -> { vm.show("${r.code}: ${r.message}"); return@launch }
                                     }
-                                    // 3) 没有开场白：保持原行为，让 AI 现编
-                                    vm.show("正在生成开场白…")
-                                    createTheaterNow(null)
                                 } finally {
                                     stageLoading = false
                                 }
@@ -721,7 +757,7 @@ fun ChatScreen(
                 }
             }
             } // 关闭底层左右操作 Row
-            // 普通聊天独立居中标题层：左右让出安全边距后整体居中；名字超长截断，18+ 图标固定保留。
+            // 普通聊天独立居中标题层：左右让出安全边距后整体居中；名字超长截断，双爱心角标固定保留。
             if (theaterSessionId == null) {
                 Box(
                     Modifier.align(Alignment.Center).widthIn(max = normalTitleMaxWidth),
@@ -729,20 +765,15 @@ fun ChatScreen(
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
-                            val nameMaxWidth = (normalTitleMaxWidth - if (nsfwActive) 24.dp else 0.dp).coerceAtLeast(0.dp)
+                            val nameMaxWidth = (normalTitleMaxWidth - if (adultTheaterActive) 23.dp else 0.dp).coerceAtLeast(0.dp)
                             Text(
                                 charName, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 18.sp,
                                 color = Wx.Text, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.widthIn(max = nameMaxWidth),
                             )
-                            if (nsfwActive) {
-                                Spacer(Modifier.width(4.dp))
-                                Image(
-                                    painter = painterResource(R.drawable.ic_18plus_tm_red),
-                                    contentDescription = "成人内容已开启",
-                                    modifier = Modifier.size(20.dp),
-                                    contentScale = ContentScale.Fit,
-                                )
+                            if (adultTheaterActive) {
+                                Spacer(Modifier.width(5.dp))
+                                DoubleHeartBadge()
                             }
                         }
                         if (busy) {
@@ -779,6 +810,20 @@ fun ChatScreen(
                 modifier = Modifier.weight(0.38f),
             )
         }
+        if (theaterSessionId == null && activeTheater != null) {
+            val ongoingId = activeTheater?.id
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 6.dp)
+                    .clip(RoundedCornerShape(10.dp)).background(Wx.GreenSoft)
+                    .clickable { if (ongoingId != null) nav.navigate(Routes.stageChat(cid, ongoingId)) { launchSingleTop = true } }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("继续小剧场", fontSize = 12.sp, color = Wx.GreenDark, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f))
+                Text("有进行中的小剧场，点击恢复 ›", fontSize = 11.sp, color = Wx.Green)
+            }
+        }
         if (disconnected || error != null) {
             Row(
                 Modifier.fillMaxWidth().background(Wx.GreenSoft).padding(horizontal = 12.dp, vertical = 4.dp),
@@ -795,7 +840,7 @@ fun ChatScreen(
         LazyColumn(
             state = listState,
             reverseLayout = true,
-            modifier = Modifier.weight(1f).fillMaxWidth().background(if (intimate) Color(0xFFFFF7F0) else Wx.Bg),
+            modifier = Modifier.weight(1f).fillMaxWidth().background(if (intimate && adultTheaterActive) Color(0xFFFFF7F0) else Wx.Bg),
             contentPadding = PaddingValues(vertical = 8.dp),
         ) {
             if (showHidePlaceholder) {
@@ -813,7 +858,7 @@ fun ChatScreen(
                 // 流式回复槽固定在 index 0，最新消息紧挨其上；稳定的 key 保证滚动位置不因新增条目跳动。
                 if (streaming) {
                     item(key = "slot_streaming_partial") {
-                        StreamingPartialRow(chat, mode, cid, charName, intimate)
+                        StreamingPartialRow(chat, mode, cid, charName, intimate && adultTheaterActive)
                     }
                 }
                 items(
@@ -850,7 +895,7 @@ fun ChatScreen(
                             }
                         } else {
                             NarrativeMessageRow(
-                                m, isMe, render, intimate,
+                                m, isMe, render, intimate && adultTheaterActive,
                                 showHook = mode == "story" && !afterglow && hookMode != "off",
                             ) { menuFor = m }
                         }
@@ -862,36 +907,6 @@ fun ChatScreen(
                         Text("正在生成开场白…", fontSize = 13.sp, color = Wx.Sub,
                             modifier = Modifier.fillMaxWidth().padding(24.dp),
                             textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-                    }
-                }
-                if (showIntimatePrompt) {
-                    item(key = "hdr_intimate_prompt") {
-                        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
-                            .background(Color(0xFFFFEFE2), RoundedCornerShape(8.dp)).padding(8.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            Text("这一刻可以进入亲密剧情", fontSize = 12.sp, color = Color(0xFF9A5F48),
-                                modifier = Modifier.weight(1f))
-                            TextButton(onClick = {
-                                intimatePrompt = false; intimate = true; afterglow = false
-                                optionsOn = false; hookMode = "off"
-                            }, contentPadding = PaddingValues(4.dp)) { Text("进入亲密剧情 ›", fontSize = 11.sp, color = Color(0xFFB4573E)) }
-                            TextButton(onClick = { intimatePrompt = false }, contentPadding = PaddingValues(4.dp)) {
-                                Text("暂时不要", fontSize = 11.sp, color = Wx.Sub)
-                            }
-                        }
-                    }
-                }
-                if (showEnterIntimate) {
-                    item(key = "hdr_enter_intimate") {
-                        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
-                            horizontalArrangement = Arrangement.End) {
-                            TextButton(onClick = {
-                                intimate = true; afterglow = false; optionsOn = false; hookMode = "off"
-                                hideIntimate = false
-                            }, contentPadding = PaddingValues(4.dp)) {
-                                Text("进入亲密剧情 ›", fontSize = 11.sp, color = Color(0xFFB4573E))
-                            }
-                        }
                     }
                 }
                 if (showChatSceneHeader) {
@@ -919,7 +934,7 @@ fun ChatScreen(
                             Text("呼吸、沉默、触碰和事后对话都可以继续。", fontSize = 11.sp, color = Wx.Sub,
                                 modifier = Modifier.padding(top = 2.dp))
                             TextButton(enabled = !readOnly, onClick = {
-                                if (theaterSessionId != null) endStage()
+                                if (theaterSessionId != null) requestExitTheater()
                                 else { afterglow = false; intimate = false; mode = "chat"; vm.setChatMode(cid, "chat") }
                             }, contentPadding = PaddingValues(0.dp)) {
                                 Text("回到普通聊天", fontSize = 12.sp, color = Color(0xFFB4573E))
@@ -970,7 +985,7 @@ fun ChatScreen(
             }
         }
         // 底部输入区
-        Column(Modifier.fillMaxWidth().background(if (intimate && nsfwActive) Color(0xFFFFF7F0) else Color(0xFFF7F7F7))) {
+        Column(Modifier.fillMaxWidth().background(if (intimate && adultTheaterActive) Color(0xFFFFF7F0) else Color(0xFFF7F7F7))) {
             if (mode == "story" && !afterglow) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.End) {
@@ -1269,9 +1284,19 @@ fun ChatScreen(
                 openingOptions = null
                 if (!stageLoading) {
                     stageLoading = true
-                    vm.show(if (picked == null) "正在生成开场白…" else "正在进入舞台…")
+                    vm.show(if (picked == null) "正在生成开场白…" else "正在进入小剧场…")
                     scope.launch {
                         try { createTheaterNow(picked?.id) } finally { stageLoading = false }
+                    }
+                }
+            },
+            onCustom = { text ->
+                openingOptions = null
+                if (!stageLoading) {
+                    stageLoading = true
+                    vm.show("正在进入小剧场…")
+                    scope.launch {
+                        try { createTheaterNow(null, text) } finally { stageLoading = false }
                     }
                 }
             },
@@ -1431,7 +1456,7 @@ fun ChatScreen(
             title = { Text("导演备注") },
             text = {
                 Column {
-                    Text("只在当前舞台生效，作为幕后指令带给 AI，不显示为聊天消息、不进聊天记录；每条最多 1000 字，每轮合计最多带 3 条。",
+                    Text("只在当前小剧场生效，作为幕后指令带给 AI，不显示为聊天消息、不进聊天记录；每条最多 1000 字，每轮合计最多带 3 条。",
                         fontSize = 11.sp, color = Wx.Sub, lineHeight = 16.sp)
                     Spacer(Modifier.height(6.dp))
                     if (directorNotes.isEmpty()) {
@@ -1584,6 +1609,20 @@ fun ChatScreen(
                 }
             }
         }
+    }
+    if (showExitTheaterDialog) {
+        AlertDialog(
+            onDismissRequest = { showExitTheaterDialog = false },
+            title = { Text("离开小剧场？") },
+            text = { Text("暂时离开会保留当前小剧场进度、消息和导演备注，可从普通聊天页的“继续小剧场”回来；结束小剧场会生成结束回顾并结束本次小剧场。") },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = { showExitTheaterDialog = false }) { Text("取消", color = Wx.Sub) }
+                    TextButton(onClick = { showExitTheaterDialog = false; leaveTheaterTemporarily() }) { Text("暂时离开", color = Wx.Green) }
+                    TextButton(onClick = { showExitTheaterDialog = false; endStage() }) { Text("结束小剧场", color = Wx.Danger) }
+                }
+            },
+        )
     }
     if (stateText != null) {
         WxAlertDialog(

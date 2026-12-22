@@ -41,7 +41,7 @@ fun RoleListScreen(vm: AppViewModel, nav: NavHostController) {
     val scope = rememberCoroutineScope()
     var pickerFor by remember { mutableStateOf<Character?>(null) }
     var stageTarget by remember { mutableStateOf<Character?>(null) }
-    var stageStatus by remember { mutableStateOf("正在进入舞台…") }
+    var stageStatus by remember { mutableStateOf("正在进入小剧场…") }
     var openingPicker by remember { mutableStateOf<Pair<Character, List<Opening>>?>(null) }
     var avatarForId by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -65,13 +65,13 @@ fun RoleListScreen(vm: AppViewModel, nav: NavHostController) {
         nav.navigate(Routes.chat(c.id)) { launchSingleTop = true }
     }
 
-    suspend fun createStageNow(c: Character, openingId: String?): Boolean {
-        when (val created = vm.api.createTheaterSession(c.id, "默契", openingId)) {
+    suspend fun createStageNow(c: Character, openingId: String?, openingContent: String? = null): Boolean {
+        when (val created = vm.api.createTheaterSession(c.id, "默契", openingId, openingContent)) {
             is ApiResult.Success -> {
                 val obj = runCatching { JSONObject(created.body) }.getOrNull()
                 val sid = obj?.optString("id").orEmpty()
                 if (sid.isBlank()) {
-                    vm.show("进入舞台失败：未返回舞台场次")
+                    vm.show("进入小剧场失败：未返回小剧场场次")
                     return false
                 }
                 val adjusted = obj?.optBoolean("style_adjusted", false) == true
@@ -79,12 +79,12 @@ fun RoleListScreen(vm: AppViewModel, nav: NavHostController) {
                 vm.selectCharacter(c.id)
                 nav.navigate(Routes.stageChat(c.id, sid)) { launchSingleTop = true }
                 if (adjusted || adjustedMsg.isNotEmpty()) {
-                    vm.show(adjustedMsg.ifBlank { "舞台风格已根据当前设置自动调整。" })
+                    vm.show(adjustedMsg.ifBlank { "小剧场风格已根据当前设置自动调整。" })
                 }
                 return true
             }
             is ApiResult.Failure -> {
-                vm.show("进入舞台失败：${created.message.ifBlank { created.code }}")
+                vm.show("进入小剧场失败：${created.message.ifBlank { created.code }}")
                 return false
             }
         }
@@ -94,7 +94,7 @@ fun RoleListScreen(vm: AppViewModel, nav: NavHostController) {
         if (stageTarget != null) return
         pickerFor = null
         stageTarget = c
-        stageStatus = "正在检查舞台…"
+        stageStatus = "正在检查小剧场…"
         scope.launch {
             try {
                 // 1) 有进行中的舞台就直接恢复
@@ -108,42 +108,36 @@ fun RoleListScreen(vm: AppViewModel, nav: NavHostController) {
                         }
                     }
                     is ApiResult.Failure -> {
-                        vm.show("进入舞台失败：${list.message.ifBlank { list.code }}")
+                        vm.show("进入小剧场失败：${list.message.ifBlank { list.code }}")
                         return@launch
                     }
                 }
-                // 2) 没有进行中的舞台：看看这个角色有没有开场白库
+                // 2) 没有进行中的舞台：读取开场白库（即使 0 条也弹选择器：自己写一个 / 让 AI 现编）
                 stageStatus = "正在读取开场白…"
                 when (val r = vm.api.openings(c.id)) {
                     is ApiResult.Success -> {
-                        val list = Models.openings(r.body)
-                        if (list.isNotEmpty()) {
-                            stageTarget = null
-                            openingPicker = c to list
-                            return@launch
-                        }
+                        stageTarget = null
+                        openingPicker = c to Models.openings(r.body)
+                        return@launch
                     }
                     is ApiResult.Failure -> {
                         vm.show("读取开场白失败：${r.message.ifBlank { r.code }}")
                         return@launch
                     }
                 }
-                // 3) 没有开场白：保持原行为，让 AI 现编
-                stageStatus = "正在生成开场白…"
-                if (!createStageNow(c, null)) return@launch
             } finally {
                 stageTarget = null
             }
         }
     }
 
-    fun enterStageWithOpening(c: Character, openingId: String?) {
+    fun enterStageWithOpening(c: Character, openingId: String?, openingContent: String? = null) {
         if (stageTarget != null) return
         stageTarget = c
-        stageStatus = if (openingId == null) "正在生成开场白…" else "正在进入舞台…"
+        stageStatus = if (openingId == null && openingContent == null) "正在生成开场白…" else "正在进入小剧场…"
         scope.launch {
             try {
-                if (!createStageNow(c, openingId)) return@launch
+                if (!createStageNow(c, openingId, openingContent)) return@launch
             } finally {
                 stageTarget = null
             }
@@ -195,7 +189,7 @@ fun RoleListScreen(vm: AppViewModel, nav: NavHostController) {
         }
 
         stageTarget?.let { target ->
-            BackHandler(enabled = true) { vm.show("正在进入「${target.name}」的舞台，请稍候…") }
+            BackHandler(enabled = true) { vm.show("正在进入「${target.name}」的小剧场，请稍候…") }
             Box(
                 Modifier.fillMaxSize().background(Color(0x66000000)).clickable(onClick = {}),
                 contentAlignment = Alignment.Center,
@@ -222,16 +216,16 @@ fun RoleListScreen(vm: AppViewModel, nav: NavHostController) {
             text = {
                 Column(Modifier.fillMaxWidth()) {
                     Text("「${target.name}」", fontSize = 13.sp, color = Wx.Sub, modifier = Modifier.padding(bottom = 8.dp))
-                    ModeOption("聊天模式", "进入普通气泡聊天，不自动创建舞台") {
+                    ModeOption("聊天模式", "进入普通气泡聊天，不自动创建小剧场") {
                         pickerFor = null
                         openChat(target)
                     }
                     Spacer(Modifier.height(8.dp))
-                    ModeOption("舞台模式", "有进行中的舞台就恢复，没有就新建并生成开场白") {
+                    ModeOption("小剧场模式", "有进行中的小剧场就恢复，没有就新建并生成开场白") {
                         enterStage(target)
                     }
                     Spacer(Modifier.height(8.dp))
-                    ModeOption("开场白库", "管理进入舞台时可选的几段开场白（标题 + 正文）") {
+                    ModeOption("开场白库", "管理进入小剧场时可选的几段开场白（标题 + 正文）") {
                         pickerFor = null
                         nav.navigate(Routes.openings(target.id)) { launchSingleTop = true }
                     }
@@ -261,6 +255,10 @@ fun RoleListScreen(vm: AppViewModel, nav: NavHostController) {
             onPick = { picked ->
                 openingPicker = null
                 enterStageWithOpening(target, picked?.id)
+            },
+            onCustom = { text ->
+                openingPicker = null
+                enterStageWithOpening(target, null, text)
             },
         )
     }

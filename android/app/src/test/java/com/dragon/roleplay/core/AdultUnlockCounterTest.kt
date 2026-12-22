@@ -100,6 +100,6 @@ class AdultUnlockCounterTest {
         assertFalse("从关→开不收起", AdultModePolicy.shouldHideAfterGlobalDisabled(wasEnabled = false, nowEnabled = true))
         assertFalse("保持开不收起", AdultModePolicy.shouldHideAfterGlobalDisabled(wasEnabled = true, nowEnabled = true))
         assertFalse("保持关不重复收起", AdultModePolicy.shouldHideAfterGlobalDisabled(wasEnabled = false, nowEnabled = false))
-        assertEquals("已关闭并隐藏成人设置", AdultModePolicy.GLOBAL_DISABLED_HIDDEN_MESSAGE)
+        assertEquals("已关闭并隐藏深度内容设置", AdultModePolicy.GLOBAL_DISABLED_HIDDEN_MESSAGE)
     }
 }

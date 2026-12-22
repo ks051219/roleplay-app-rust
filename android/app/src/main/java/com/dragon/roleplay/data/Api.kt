@@ -19,7 +19,17 @@ class Api(private val client: ApiClient) {
         "POST", "/api/auth/login", ApiClient.jsonBody("username" to username, "password" to password)
     )
 
-    suspend fun characters(): ApiResult = client.execute("GET", "/api/characters?limit=50")
+    suspend fun characters(limit: Int = 50): ApiResult = client.execute("GET", "/api/characters?limit=$limit")
+
+    /** 读取角色卡后置指令（PHI）与年龄锁定状态。 */
+    suspend fun postHistory(characterId: String): ApiResult =
+        client.execute("GET", "/api/characters/$characterId/post-history")
+
+    /** 保存角色卡后置指令原文（空串清空）；只改 PHI 独立字段。 */
+    suspend fun patchPostHistory(characterId: String, postHistoryInstructions: String): ApiResult {
+        val body = JSONObject().apply { put("post_history_instructions", postHistoryInstructions) }
+        return client.execute("PATCH", "/api/characters/$characterId/post-history", body.toString())
+    }
 
     /** 后端 POST /api/characters 必带 gender（女 / 男 / 其他）。 */
     suspend fun createCharacter(name: String, gender: String): ApiResult = client.execute(
@@ -128,6 +138,14 @@ class Api(private val client: ApiClient) {
     suspend fun setRelation(characterId: String, stage: String, userRelation: String): ApiResult {
         val body = JSONObject().apply {
             put("stage", stage)
+            put("user_relation", userRelation)
+        }
+        return client.execute("POST", "/api/characters/$characterId/growth/relation", body.toString())
+    }
+
+    /** 只修改“与你的关系”标签，不传 stage，不会改动角色感情阶段或分数。 */
+    suspend fun setUserRelation(characterId: String, userRelation: String): ApiResult {
+        val body = JSONObject().apply {
             put("user_relation", userRelation)
         }
         return client.execute("POST", "/api/characters/$characterId/growth/relation", body.toString())
@@ -416,10 +434,17 @@ class Api(private val client: ApiClient) {
     suspend fun theaterSessions(characterId: String): ApiResult =
         client.execute("GET", "/api/characters/$characterId/theater/sessions")
 
-    suspend fun createTheaterSession(characterId: String, style: String = "默契", openingId: String? = null): ApiResult {
+    suspend fun createTheaterSession(
+        characterId: String,
+        style: String = "默契",
+        openingId: String? = null,
+        openingContent: String? = null,
+    ): ApiResult {
         val body = JSONObject().apply {
             put("style", style)
+            // opening_id 与 opening_content 不并存；自定义开场只随本次请求发送，不写入开场白库。
             if (!openingId.isNullOrBlank()) put("opening_id", openingId)
+            else if (!openingContent.isNullOrBlank()) put("opening_content", openingContent.trim())
         }
         return client.execute("POST", "/api/characters/$characterId/theater/sessions", body.toString())
     }

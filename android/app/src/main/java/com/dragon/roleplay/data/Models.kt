@@ -3,7 +3,14 @@ package com.dragon.roleplay.data
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class Character(val id: String, val name: String, val unread: Int = 0, val lastProactiveId: String? = null, val hasChat: Boolean = false, val lastChatAt: String? = null, val gender: String = "")
+/** 仅 JSON 布尔 true 才视为开启；缺失、null、非布尔字符串/数字等一律 fail-closed。 */
+internal fun strictTrueFlag(value: Any?): Boolean = value == true
+
+data class Character(
+    val id: String, val name: String, val unread: Int = 0, val lastProactiveId: String? = null,
+    val hasChat: Boolean = false, val lastChatAt: String? = null, val gender: String = "",
+    val age: Int? = null, val nsfwEnabled: Boolean = false, val nsfwLocked: Boolean = false,
+)
 data class UserPersona(val id: String, val name: String, val description: String)
 data class AppSettings(
     val nsfwGlobalEnabled: Boolean = false,
@@ -101,7 +108,7 @@ data class GrowthState(
     val trainingStage: String = "未服", val heartDefenseStage: String = "戒备", val canSelfGrow: Boolean = false,
     val seed: SeedDraft = SeedDraft(), val storyDays: Double = 0.0,
     val userRelation: String = "",
-    val nsfwActive: Boolean = true,
+    val nsfwActive: Boolean = false,
     val nsfwLocked: Boolean = false,
     val growthAxes: GrowthAxes = GrowthAxes(),
     val trainingStageIndex: Int? = null,
@@ -338,14 +345,37 @@ data class DialogueExample(
     val createdAt: String = "", val updatedAt: String = "",
 )
 
+/** 描写程度兼容归一：subtle/standard/card 原样；旧值 explicit/detailed 及非法值映射为 card；缺失/空默认 standard。 */
+internal fun normalizeSexDescription(raw: String?): String {
+    val v = raw?.trim()
+    return when (v) {
+        "subtle", "standard", "card" -> v ?: "standard"
+        null, "" -> "standard"
+        else -> "card"
+    }
+}
+
+/** 场景用语兼容归一：off/light/card 原样；旧值 medium/heavy 及非法值映射为 card；缺失/空默认 off。 */
+internal fun normalizeObjectificationLevel(raw: String?): String {
+    val v = raw?.trim()
+    return when (v) {
+        "off", "light", "card" -> v ?: "off"
+        null, "" -> "off"
+        else -> "card"
+    }
+}
+
 object Models {
     fun characters(body: String): List<Character> = try {
         val arr = JSONObject(body).optJSONArray("items") ?: JSONArray()
         (0 until arr.length()).mapNotNull { i ->
             val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val age = if (o.has("age") && !o.isNull("age")) o.optInt("age") else null
             Character(o.optString("id"), o.optString("name"), o.optInt("unread", 0),
                 o.nullableString("last_proactive_id"), o.optBoolean("has_chat", false),
-                o.nullableString("last_chat_at"), o.stringOrEmpty("gender"))
+                o.nullableString("last_chat_at"), o.stringOrEmpty("gender"),
+                age, o.optBoolean("nsfw_enabled", false),
+                o.optBoolean("nsfw_locked", age == null || age < 18))
         }
     } catch (e: Exception) { emptyList() }
 
@@ -354,7 +384,11 @@ object Models {
     } catch (e: Exception) { null }
 
     fun character(body: String): Character? = try {
-        val o = JSONObject(body); Character(o.optString("id"), o.optString("name"), gender = o.stringOrEmpty("gender"))
+        val o = JSONObject(body)
+        val age = if (o.has("age") && !o.isNull("age")) o.optInt("age") else null
+        Character(o.optString("id"), o.optString("name"), gender = o.stringOrEmpty("gender"),
+            age = age, nsfwEnabled = o.optBoolean("nsfw_enabled", false),
+            nsfwLocked = o.optBoolean("nsfw_locked", age == null || age < 18))
     } catch (e: Exception) { null }
 
     fun messages(body: String): List<Message> = try {
@@ -612,7 +646,8 @@ object Models {
     fun growth(body: String): GrowthState = try {
         val o = JSONObject(body)
         val nsfwEnabled = o.optBoolean("nsfw_enabled", false)
-        val nsfwActive = if (o.has("nsfw_active")) o.optBoolean("nsfw_active", nsfwEnabled) else nsfwEnabled
+        // MF-2：nsfw_active 缺失、null 或非布尔（字符串/数字等）一律 fail-closed 为 false，不回落到 nsfwEnabled。
+        val nsfwActive = strictTrueFlag(o.opt("nsfw_active"))
         GrowthState(
             o.optString("character_id"),
             if (o.isNull("age")) null else o.optInt("age"),
@@ -832,8 +867,8 @@ object Models {
             o.optBoolean("nsfw_global_enabled", false),
             o.optString("nsfw_jailbreak_mode", "standard").ifBlank { "standard" },
             o.optString("nsfw_profanity_level", "off"),
-            o.optString("nsfw_sex_description", "standard"),
-            o.optString("nsfw_objectification_level", "off"),
+            normalizeSexDescription(o.optString("nsfw_sex_description", "standard")),
+            normalizeObjectificationLevel(o.optString("nsfw_objectification_level", "off")),
             o.optString("nsfw_profanity_words", ""),
             o.optString("nsfw_objectification_words", ""),
             o.optBoolean("auto_intimate_enabled", true),
