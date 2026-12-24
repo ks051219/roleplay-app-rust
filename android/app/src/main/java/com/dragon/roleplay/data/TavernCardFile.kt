@@ -14,7 +14,8 @@ import java.util.zip.Inflater
 object TavernCardFile {
     private val PNG_SIG = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
 
-    private fun isPng(bytes: ByteArray): Boolean =
+    /** 供导入页判断是否显示“用卡面 PNG 作头像”。 */
+    fun isPng(bytes: ByteArray): Boolean =
         bytes.size >= PNG_SIG.size && PNG_SIG.indices.all { bytes[it] == PNG_SIG[it] }
 
     private fun cleanText(bytes: ByteArray): String =
@@ -42,12 +43,12 @@ object TavernCardFile {
             throw IllegalArgumentException(if (png) "PNG 里的角色卡数据不是有效的 JSON" else "文件不是有效的角色卡 JSON")
         }
         if (obj.has("entries") && !obj.has("data") && !obj.has("first_mes") && !obj.has("description")) {
-            throw IllegalArgumentException("这看起来是酒馆世界书文件，请在第 2 步选择它")
+            throw IllegalArgumentException("这看起来是酒馆背景设定文件，请在第 2 步选择它")
         }
         val data = cardDataObject(obj)
         val looksLikeCard = data.has("name") || data.has("first_mes") || data.has("description") ||
             data.has("mes_example") || data.has("personality")
-        if (!looksLikeCard) throw IllegalArgumentException("文件里没有找到角色卡字段（name / first_mes / description 等）")
+        if (!looksLikeCard) throw IllegalArgumentException("文件里没有找到角色卡内容（name / first_mes / description 等）")
         return obj
     }
 
@@ -61,16 +62,16 @@ object TavernCardFile {
             return try {
                 JSONObject().put("entries", JSONArray(text))
             } catch (e: Exception) {
-                throw IllegalArgumentException("世界书不是有效的 JSON")
+                throw IllegalArgumentException("背景设定不是有效的 JSON")
             }
         }
-        if (!text.startsWith("{")) throw IllegalArgumentException("世界书文件不是有效的 JSON")
+        if (!text.startsWith("{")) throw IllegalArgumentException("背景设定文件不是有效的 JSON")
         val obj = try {
             JSONObject(text)
         } catch (e: Exception) {
-            throw IllegalArgumentException("世界书不是有效的 JSON")
+            throw IllegalArgumentException("背景设定不是有效的 JSON")
         }
-        if (!obj.has("entries")) throw IllegalArgumentException("世界书里没有 entries 字段")
+        if (!obj.has("entries")) throw IllegalArgumentException("背景设定里没有可用的设定内容")
         return obj
     }
 

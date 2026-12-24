@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -34,7 +36,7 @@ fun AddressTermsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 terms.clear(); terms.putAll(info.terms)
                 currentStage = info.currentStage; currentTerm = info.currentTerm
             }
-            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
         }
         loaded = true
     }
@@ -50,7 +52,7 @@ fun AddressTermsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                         currentStage = info.currentStage; currentTerm = info.currentTerm
                         vm.show("称呼已保存")
                     }
-                    is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                    is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                 }
                 saving = false
             }
@@ -58,7 +60,7 @@ fun AddressTermsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     }) { modifier ->
         Column(modifier.fillMaxSize().background(Wx.Bg).verticalScroll(rememberScrollState())
             .padding(horizontal = 14.dp)) {
-            Text("她对你的称呼会随感情阶段自动变化；某个阶段没填，就沿用最近一个已填写的称呼。",
+            Text("她对你的称呼会随着关系阶段自动变化；某个阶段没填，就用最近一个填过的称呼。",
                 fontSize = 11.sp, color = Wx.Sub, lineHeight = 17.sp,
                 modifier = Modifier.padding(top = 10.dp, bottom = 4.dp))
             Surface(shape = MaterialTheme.shapes.medium, color = Wx.GreenSoft,
@@ -77,9 +79,9 @@ fun AddressTermsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     }
                 }
                 WxField("这一阶段她怎么称呼你", terms[stage].orEmpty(), { terms[stage] = it.take(30) },
-                    placeholder = "留空则沿用上一阶段")
+                    placeholder = "留空就用上一个填过的称呼")
             }
-            Text("留空并保存会清除该阶段单独设置的称呼。称呼会写入提示词，但不会强行每句话都叫。",
+            Text("留空并保存会清除该阶段单独设置的称呼。这些称呼会作为参考资料带给 AI，但不会让她每句话都这样叫你。",
                 fontSize = 10.5.sp, color = Wx.Sub, lineHeight = 16.sp,
                 modifier = Modifier.padding(top = 10.dp, bottom = 20.dp))
         }

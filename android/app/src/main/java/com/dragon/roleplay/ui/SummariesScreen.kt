@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -35,7 +37,7 @@ fun SummariesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
             is ApiResult.Success -> {
                 items.clear(); items.addAll(Models.summaries(r.body)); loaded = true
             }
-            is ApiResult.Failure -> { loaded = true; vm.show("${r.code}: ${r.message}") }
+            is ApiResult.Failure -> { loaded = true; vm.show("${userErrorText(r.code, r.message)}") }
         }
     }
     LaunchedEffect(cid) { reload() }
@@ -52,7 +54,7 @@ fun SummariesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     scope.launch {
                         when (val r = vm.api.generateSummary(cid)) {
                             is ApiResult.Success -> { vm.show("已生成并保存"); reload() }
-                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                         }
                         generating = false
                     }
@@ -60,8 +62,8 @@ fun SummariesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 enabled = !generating,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                 shape = RoundedCornerShape(8.dp),
-            ) { Text(if (generating) "正在整理最近聊天…" else "从最近聊天生成前情提要", fontSize = 13.sp) }
-            Text("生成只读取最近聊天并新增一条摘要，不改动聊天记录和记忆；生成后可继续手动编辑。",
+            ) { Text(if (generating) "正在根据最近聊天生成前情提要…" else "根据最近聊天生成前情提要", fontSize = 13.sp) }
+            Text("只会读取最近聊天并新增一条前情提要，不会改动聊天记录和记忆；生成后还可以自己改。",
                 fontSize = 10.5.sp, color = Wx.Sub,
                 modifier = Modifier.padding(horizontal = 14.dp))
             LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
@@ -134,7 +136,7 @@ fun SummariesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                         }
                         when (r) {
                             is ApiResult.Success -> { showEditor = false; vm.show("已保存"); reload() }
-                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                         }
                     }
                 }) { Text("保存", color = Wx.Green) }
@@ -152,7 +154,7 @@ fun SummariesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 scope.launch {
                     when (val r = vm.api.deleteSummary(cid, del.id)) {
                         is ApiResult.Success -> { vm.show("已删除"); reload() }
-                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                        is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                     }
                 }
             }) { Text("删除", color = Wx.Danger) } },

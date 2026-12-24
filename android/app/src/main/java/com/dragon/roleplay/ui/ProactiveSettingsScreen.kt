@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -33,7 +35,7 @@ fun ProactiveSettingsScreen(vm: AppViewModel, nav: NavHostController, cid: Strin
         scope.launch {
             when (val r = vm.api.proactiveSettings(cid)) {
                 is ApiResult.Success -> state = Models.proactiveSettings(r.body)
-                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
             }
             loading = false
         }
@@ -46,7 +48,7 @@ fun ProactiveSettingsScreen(vm: AppViewModel, nav: NavHostController, cid: Strin
             val body = JSONObject().apply { patch.forEach { (k, v) -> put(k, v) } }
             when (val r = vm.api.patchProactiveSettings(cid, body.toString())) {
                 is ApiResult.Success -> { state = Models.proactiveSettings(r.body); vm.show("已保存") }
-                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
             }
             saving = false
         }
@@ -55,24 +57,24 @@ fun ProactiveSettingsScreen(vm: AppViewModel, nav: NavHostController, cid: Strin
     Column(Modifier.fillMaxSize().background(Wx.Bg)) {
         Row(Modifier.fillMaxWidth().height(48.dp).background(Wx.Bg), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = { nav.popBackStack() }) { Text("‹", fontSize = 30.sp, color = Wx.Text) }
-            Text("${name} · 主动消息", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Wx.Text)
+            Text("${name} · 她主动发来的消息", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Wx.Text)
         }
         if (loading) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Wx.Green) }
         } else {
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(12.dp)) {
                 Column(Modifier.fillMaxWidth().background(Color.White, RoundedCornerShape(10.dp))) {
-                    SwitchRow("允许角色主动发消息", "开启后，约定回访、沉默回访和生活分享会出现在聊天里。", state.enabled) {
+                    SwitchRow("允许她主动发消息", "打开后，约好的回访、你很久没说话时她来找你、她的日常分享，会出现在聊天里。", state.enabled) {
                         state = state.copy(enabled = it); save(mapOf("enabled" to it))
                     }
                     HorizontalDivider(color = Color(0xFFF2F2F2))
-                    SwitchRow("暂停", "暂停后不再生成新的主动消息，已有记录保留。", state.paused) {
+                    SwitchRow("暂停", "暂停后她不会再来找你，已有记录保留。", state.paused) {
                         state = state.copy(paused = it); save(mapOf("paused" to it))
                     }
                     HorizontalDivider(color = Color(0xFFF2F2F2))
                     Column(Modifier.padding(12.dp)) {
                         Text("频率", fontSize = 13.5.sp, color = Wx.Text)
-                        Text("越频繁越容易收到；会避开你们正在聊的时候，每天最多 1–3 条。", fontSize = 10.5.sp, color = Wx.Sub)
+                        Text("越频繁越容易收到；你们正聊着时不会打扰，每天最多 1–3 条。", fontSize = 10.5.sp, color = Wx.Sub)
                         Row(Modifier.padding(top = 7.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf("low" to "少", "normal" to "正常", "high" to "多").forEach { (key, label) ->
                                 ModeChip(label, state.frequency == key) {
@@ -93,14 +95,14 @@ fun ProactiveSettingsScreen(vm: AppViewModel, nav: NavHostController, cid: Strin
                         when (val r = vm.api.triggerProactive(cid)) {
                             is ApiResult.Success -> {
                                 val content = Models.triggerProactiveMessage(r.body)
-                                vm.show("已主动发来：${content.take(30)}")
+                                vm.show("她主动发来：${content.take(30)}")
                             }
-                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                         }
                         saving = false
                     }
-                }, modifier = Modifier.padding(top = 10.dp).fillMaxWidth()) { Text("现在试发一条", color = Wx.Green) }
-                Text("主动消息会结合真实时间、情绪和生活状态、最近日记以及临近的纪念日/约定自然生成；本身不会增加关系分或默契分，你回复后按正常聊天计算。",
+                }, modifier = Modifier.padding(top = 10.dp).fillMaxWidth()) { Text("现在让她试发一条", color = Wx.Green) }
+                Text("她主动发来的消息会结合真实时间、情绪和生活状态、最近日记以及临近的纪念日/约定自然生成；本身不会增加关系分或默契分，你回复后按正常聊天计算。",
                     fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(top = 12.dp))
             }
         }
@@ -123,8 +125,8 @@ private fun QuietTimeEditor(state: ProactiveSettings, saving: Boolean, onSave: (
     var start by remember(state.quietStart) { mutableStateOf(state.quietStart) }
     var end by remember(state.quietEnd) { mutableStateOf(state.quietEnd) }
     Column(Modifier.padding(12.dp)) {
-        Text("安静时段", fontSize = 13.5.sp, color = Wx.Text)
-        Text("这个时间段内不发主动消息（按北京时间），格式如 23:00 和 08:00。", fontSize = 10.5.sp, color = Wx.Sub)
+        Text("不打扰的时间", fontSize = 13.5.sp, color = Wx.Text)
+        Text("这个时间段里她不会主动发消息（按北京时间），格式如 23:00 和 08:00。", fontSize = 10.5.sp, color = Wx.Sub)
         Row(
             Modifier.fillMaxWidth().padding(top = 6.dp),
             verticalAlignment = Alignment.CenterVertically,

@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -52,7 +54,7 @@ fun WorldBookScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     suspend fun reload() {
         when (val r = vm.api.worldEntries(cid)) {
             is ApiResult.Success -> { entries.clear(); entries.addAll(Models.worldEntries(r.body)) }
-            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
         }
     }
     LaunchedEffect(cid) { reload() }
@@ -68,7 +70,7 @@ fun WorldBookScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
             try {
                 when (val r = vm.api.patchWorldEntry(cid, e.id, JSONObject().put("disabled", !enable).toString())) {
                     is ApiResult.Success -> Unit
-                    is ApiResult.Failure -> { vm.show("${r.code}: ${r.message}"); reload() }
+                    is ApiResult.Failure -> { vm.show("${userErrorText(r.code, r.message)}"); reload() }
                 }
             } finally { toggling = false }
         }
@@ -80,9 +82,9 @@ fun WorldBookScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 val text = withContext(Dispatchers.IO) {
                     runCatching {
                         ctx.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                    }.onFailure { RoleplayLog.log(ctx, "IMPORT", "读取所选文件失败", it) }.getOrNull()
+                    }.onFailure { RoleplayLog.log(ctx, "IMPORT", "读取文件失败，请重新选择", it) }.getOrNull()
                 }
-                if (text.isNullOrBlank()) vm.show("读取文件失败") else pendingImport = text
+                if (text.isNullOrBlank()) vm.show("文件打不开，请再试一次") else pendingImport = text
             }
         }
     }
@@ -94,9 +96,9 @@ fun WorldBookScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 val ok = withContext(Dispatchers.IO) {
                     runCatching {
                         ctx.contentResolver.openOutputStream(uri)?.use { it.write(data.toByteArray(Charsets.UTF_8)) }
-                    }.onFailure { RoleplayLog.log(ctx, "EXPORT", "写入导出文件失败", it) }.isSuccess
+                    }.onFailure { RoleplayLog.log(ctx, "EXPORT", "导出文件保存失败", it) }.isSuccess
                 }
-                vm.show(if (ok) "已导出酒馆世界书" else "写入文件失败")
+                vm.show(if (ok) "已导出酒馆世界书" else "文件保存失败")
             }
         }
     }
@@ -109,15 +111,15 @@ fun WorldBookScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     val o = runCatching { JSONObject(r.body) }.getOrNull()
                     val imported = o?.optInt("imported", 0) ?: 0
                     val disabled = o?.optInt("disabled", 0) ?: 0
-                    vm.show("导入 $imported 条" + (if (disabled > 0) "，其中 $disabled 条为停用" else ""))
+                    vm.show("导入 $imported 条设定" + (if (disabled > 0) "，其中 $disabled 条为停用" else ""))
                     reload()
                 }
-                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
             }
         }
     }
 
-    PageScaffold("世界书", vm, nav, right = {
+    PageScaffold("背景设定（世界书）", vm, nav, right = {
         TextButton(onClick = { scope.launch { reload() } }) { Text("刷新", color = Wx.Green, fontSize = 12.sp) }
     }) { padding ->
         Column(padding.fillMaxSize().background(Wx.Bg)) {
@@ -125,24 +127,24 @@ fun WorldBookScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 Column(Modifier.fillMaxWidth().background(Color.White, RoundedCornerShape(14.dp)).padding(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text("$charName · 共 ${entries.size} 条", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
-                            Text("点击条目编辑", fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(top = 2.dp))
+                            Text("$charName · 共 ${entries.size} 条设定", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
+                            Text("点一条可以编辑", fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(top = 2.dp))
                         }
                     }
                     Spacer(Modifier.height(10.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = { editing = null; showEditor = true }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp)) {
-                            Text("新建条目", fontSize = 13.sp)
+                            Text("新建一条设定", fontSize = 13.sp)
                         }
                         OutlinedButton(onClick = { importChoiceOpen = true }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp)) {
-                            Text("导入世界书", fontSize = 13.sp)
+                            Text("导入背景设定", fontSize = 13.sp)
                         }
                     }
                     Spacer(Modifier.height(4.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         TextButton(onClick = {
                             previewOpen = true; previewText = ""; previewResult = ""
-                        }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("命中测试", fontSize = 12.sp, color = Wx.Sub) }
+                        }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("测试会不会触发", fontSize = 12.sp, color = Wx.Sub) }
                         TextButton(onClick = {
                             scope.launch {
                                 when (val r = vm.api.exportWorldEntries(cid)) {
@@ -150,11 +152,11 @@ fun WorldBookScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                                         exportText = r.body
                                         runCatching { exportLauncher.launch("${charName}-世界书.json") }
                                             .onFailure {
-                                                RoleplayLog.log(ctx, "EXPORT", "保存位置启动失败", it)
-                                                vm.show("打不开保存位置：${it.javaClass.simpleName}")
+                                                RoleplayLog.log(ctx, "EXPORT", "打不开保存位置，请再试一次", it)
+                                                vm.show("打不开保存位置，请再试一次")
                                             }
                                     }
-                                    is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                    is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                                 }
                             }
                         }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("导出酒馆", fontSize = 12.sp, color = Wx.Sub) }
@@ -163,7 +165,7 @@ fun WorldBookScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
             }
             if (entries.isEmpty()) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    Text("还没有世界书条目\n可以先新建，或从文件 / 粘贴导入", fontSize = 12.sp, color = Wx.Sub,
+                    Text("还没有设定条目\n可以先新建，或从文件 / 粘贴导入", fontSize = 12.sp, color = Wx.Sub,
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center, lineHeight = 20.sp)
                 }
             } else {
@@ -198,12 +200,12 @@ fun WorldBookScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                                 Text(e.content, fontSize = 12.sp, color = if (e.disabled) Wx.Sub else Wx.Text, maxLines = 4,
                                     modifier = Modifier.padding(top = 4.dp), lineHeight = 18.sp)
                                 val extra = buildString {
-                                    if (e.keysecondary.isNotEmpty()) append(" · 次级 ${e.keysecondary}")
-                                    if (e.probability < 100) append(" · 概率 ${e.probability}%")
-                                    if (e.insertPosition == 4) append(" · 聊天内深度 ${e.depth}")
-                                    if (e.group.isNotBlank()) append(" · 组 ${e.group}(${e.groupWeight})")
+                                    if (e.keysecondary.isNotEmpty()) append(" · 次要关键词 ${e.keysecondary}")
+                                    if (e.probability < 100) append(" · 出现几率 ${e.probability}%")
+                                    if (e.insertPosition == 4) append(" · 插入位置 ${e.depth}")
+                                    if (e.group.isNotBlank()) append(" · 分组 ${e.group}(${e.groupWeight})")
                                 }
-                                Text("关键词：${e.keys} · 排序 ${e.position} · 扫描 ${e.scanDepth}$extra",
+                                Text("关键词：${e.keys} · 顺序 ${e.position} · 查看最近 ${e.scanDepth} 条消息$extra",
                                     fontSize = 10.5.sp, color = Wx.Sub, modifier = Modifier.padding(top = 4.dp))
                             }
                         }
@@ -216,26 +218,26 @@ fun WorldBookScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     if (importChoiceOpen) {
         WxAlertDialog(
             onDismissRequest = { importChoiceOpen = false }, containerColor = Color.White,
-            title = { Text("导入世界书") },
+            title = { Text("导入背景设定") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("选择 JSON 来源，导入后会先让你确认合并还是清空后导入。", fontSize = 12.sp, color = Wx.Sub)
+                    Text("选择从哪里导入内容，导入后会先让你确认合并还是清空后导入。", fontSize = 12.sp, color = Wx.Sub)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         OutlinedButton(onClick = {
                             importChoiceOpen = false
                             runCatching { importLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) }
                                 .onFailure {
-                                    RoleplayLog.log(ctx, "IMPORT", "文件选择器启动失败", it)
-                                    vm.show("打不开文件选择器：${it.javaClass.simpleName}")
+                                    RoleplayLog.log(ctx, "IMPORT", "打不开文件选择窗口，请再试一次", it)
+                                    vm.show("打不开文件选择窗口，请再试一次")
                                 }
                         }, shape = RoundedCornerShape(50), contentPadding = PaddingValues(horizontal = 12.dp)) {
-                            Text("从文件导入 JSON")
+                            Text("从文件导入")
                         }
                         OutlinedButton(onClick = {
                             importChoiceOpen = false; pasteOpen = true; pasteText = ""
                         }, shape = RoundedCornerShape(50), contentPadding = PaddingValues(horizontal = 12.dp)) {
-                            Text("粘贴 JSON")
+                            Text("粘贴内容")
                         }
                     }
                 }
@@ -248,11 +250,11 @@ fun WorldBookScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
         WxAlertDialog(
             onDismissRequest = { pasteOpen = false },
             containerColor = Color.White,
-            title = { Text("粘贴世界书 JSON") },
+            title = { Text("粘贴背景设定内容") },
             text = {
                 WxTextField(
                     value = pasteText, onValueChange = { pasteText = it },
-                    placeholder = { Text("把酒馆世界书 JSON 粘贴到这里", fontSize = 12.sp) },
+                    placeholder = { Text("把酒馆世界书文件里的内容粘贴到这里", fontSize = 12.sp) },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 260.dp),
                 )
             },
@@ -260,7 +262,7 @@ fun WorldBookScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 TextButton(onClick = {
                     val text = pasteText.trim()
                     if (text.isBlank()) {
-                        vm.show("先粘贴 JSON")
+                        vm.show("请先粘贴内容")
                     } else {
                         pasteOpen = false
                         pendingImport = text
@@ -277,12 +279,12 @@ fun WorldBookScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
         WxAlertDialog(
             onDismissRequest = { pendingImport = null },
             containerColor = Color.White,
-            title = { Text("导入酒馆世界书") },
-            text = { Text("已读取 JSON。合并导入会追加到现有世界书；重复 uid 会自动换号。清空并导入会先删掉当前角色的全部世界书条目。") },
+            title = { Text("导入酒馆背景设定") },
+            text = { Text("已读取内容。合并导入会加进已有的背景设定；重复的条目编号会自动换新。清空后导入会先删掉这个角色现有的全部背景设定。") },
             confirmButton = {
                 Row {
                     TextButton(onClick = { doImport(json, false) }) { Text("合并导入") }
-                    TextButton(onClick = { doImport(json, true) }) { Text("清空并导入", color = Wx.Danger) }
+                    TextButton(onClick = { doImport(json, true) }) { Text("清空后导入", color = Wx.Danger) }
                 }
             },
             dismissButton = { TextButton(onClick = { pendingImport = null }) { Text("取消") } },
@@ -299,13 +301,13 @@ fun WorldBookScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
         WxAlertDialog(
             onDismissRequest = { previewOpen = false },
             containerColor = Color.White,
-            title = { Text("世界书命中测试") },
+            title = { Text("背景设定触发测试") },
             text = {
                 Column {
                     WxTextField(
                         value = previewText,
                         onValueChange = { previewText = it },
-                        label = { Text("输入最近消息（每行一条，最后一行是当前消息）", fontSize = 11.sp) },
+                        label = { Text("输入最近几条消息（一行一条，最后一行是刚发的）", fontSize = 11.sp) },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 80.dp, max = 160.dp),
                         minLines = 2,
                     )
@@ -324,23 +326,23 @@ fun WorldBookScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                                             val entries = o?.optJSONArray("entries")
                                             val sb = StringBuilder()
                                             if (entries == null || entries.length() == 0) {
-                                                sb.append("没有命中任何绿灯条目。")
+                                                sb.append("没有任何设定被触发。")
                                             } else {
                                                 for (i in 0 until entries.length()) {
                                                     val e = entries.optJSONObject(i) ?: continue
-                                                    sb.append("${e.optString("uid")} · 命中 ${e.optString("matched_keys")}\n")
+                                                    sb.append("${e.optString("uid")} · 触发 ${e.optString("matched_keys")}\n")
                                                     sb.append("${e.optString("content").take(120)}\n\n")
                                                 }
                                             }
                                             val dropped = o?.optJSONArray("dropped")?.length() ?: 0
-                                            if (dropped > 0) sb.append("因预算被截掉 $dropped 条。")
+                                            if (dropped > 0) sb.append("内容太长，有 $dropped 条没放进去。")
                                             previewResult = sb.toString().trim()
                                         }
-                                        is ApiResult.Failure -> previewResult = "${r.code}: ${r.message}"
+                                        is ApiResult.Failure -> previewResult = "${userErrorText(r.code, r.message)}"
                                     }
                                 }
                             },
-                        ) { Text("测试命中", fontSize = 12.sp) }
+                        ) { Text("测试哪些会用到", fontSize = 12.sp) }
                     }
                     if (previewResult.isNotBlank()) {
                         Spacer(Modifier.height(8.dp))
@@ -376,36 +378,36 @@ private fun WorldEntryEditor(
     var group by remember { mutableStateOf(entry?.group ?: "") }
     var groupWeight by remember { mutableStateOf((entry?.groupWeight ?: 100).toString()) }
     var logicMenuOpen by remember { mutableStateOf(false) }
-    val logicOptions = listOf("任一命中", "全部不命中", "非全部命中", "全部命中")
+    val logicOptions = listOf("满足任意一条", "一条都不满足", "不是全部满足", "全部满足")
     val scope = rememberCoroutineScope()
 
     WxAlertDialog(
         onDismissRequest = { onClose(false) },
         containerColor = Color.White,
-        title = { Text(if (entry == null) "新建世界书条目" else "编辑 ${entry.uid}") },
+        title = { Text(if (entry == null) "新建一条设定" else "编辑 ${entry.uid}") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                EntrySection("01 基本信息")
+                EntrySection("基本信息")
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    EntryField("uid", uid, { uid = it }, modifier = Modifier.weight(1f))
-                    EntryField("备注 / 标题（comment）", comment, { comment = it }, modifier = Modifier.weight(2.2f))
+                    EntryField("条目编号", uid, { uid = it }, modifier = Modifier.weight(1f))
+                    EntryField("名称或备注", comment, { comment = it }, modifier = Modifier.weight(2.2f))
                 }
 
-                EntrySection("02 触发条件")
-                EntryField("keys（逗号分隔）", keys, { keys = it }, modifier = Modifier.fillMaxWidth())
-                EntryField("次级关键词（逗号分隔，可选）", secondary, { secondary = it }, modifier = Modifier.fillMaxWidth())
+                EntrySection("什么时候出现")
+                EntryField("关键词（用逗号隔开）", keys, { keys = it }, modifier = Modifier.fillMaxWidth())
+                EntryField("次要关键词（用逗号隔开，可不填）", secondary, { secondary = it }, modifier = Modifier.fillMaxWidth())
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(constant, { constant = it }, modifier = Modifier.size(24.dp))
-                        Text("蓝灯常驻 (constant)", fontSize = 11.5.sp, lineHeight = 15.sp)
+                        Text("一直生效（常驻）", fontSize = 11.5.sp, lineHeight = 15.sp)
                     }
                     Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(selective, { selective = it }, modifier = Modifier.size(24.dp))
-                        Text("启用次级关键词组合 (selective)", fontSize = 11.5.sp, lineHeight = 15.sp)
+                        Text("主、次关键词同时出现才生效（组合触发）", fontSize = 11.5.sp, lineHeight = 15.sp)
                     }
                 }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("组合逻辑", fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.weight(1f))
+                    Text("组合方式", fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.weight(1f))
                     Box(Modifier.weight(1.6f)) {
                         OutlinedButton(
                             onClick = { logicMenuOpen = true },
@@ -428,31 +430,31 @@ private fun WorldEntryEditor(
                     }
                 }
 
-                EntrySection("03 内容")
-                EntryField("content", content, { content = it }, modifier = Modifier.fillMaxWidth(),
+                EntrySection("内容")
+                EntryField("设定内容", content, { content = it }, modifier = Modifier.fillMaxWidth(),
                     singleLine = false, minLines = 3)
 
-                EntrySection("04 插入与排序")
+                EntrySection("放在哪里和顺序")
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(insertPosition == 4, { insertPosition = if (it) 4 else 0 },
                         modifier = Modifier.size(24.dp))
-                    Text("聊天内按深度插入（position=4）", fontSize = 12.5.sp)
+                    Text("插入到聊天记录里（高级）", fontSize = 12.5.sp)
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    EntryField("聊天内插入深度（depth，0=最末）", insertDepth, { insertDepth = it },
+                    EntryField("插入到倒数第几条（0 表示最后）", insertDepth, { insertDepth = it },
                         modifier = Modifier.weight(1f))
-                    EntryField("扫描最近几条消息（scan_depth）", depth, { depth = it },
+                    EntryField("查看最近几条消息来找关键词", depth, { depth = it },
                         modifier = Modifier.weight(1f))
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    EntryField("分组（group，可空）", group, { group = it }, modifier = Modifier.weight(1f))
-                    EntryField("组内权重（groupWeight）", groupWeight, { groupWeight = it },
+                    EntryField("分组（可不填）", group, { group = it }, modifier = Modifier.weight(1f))
+                    EntryField("同组里的权重", groupWeight, { groupWeight = it },
                         modifier = Modifier.weight(1.35f))
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    EntryField("概率 %（100=每次，0=永不）", probability, { probability = it },
+                    EntryField("出现几率 %（100=每次，0=从不）", probability, { probability = it },
                         modifier = Modifier.weight(1f))
-                    EntryField("排序（order / position）", position, { position = it },
+                    EntryField("顺序（高级）", position, { position = it },
                         modifier = Modifier.weight(1f))
                 }
             }
@@ -481,7 +483,7 @@ private fun WorldEntryEditor(
                     else vm.api.patchWorldEntry(cid, entry.id, body)
                     when (r) {
                         is ApiResult.Success -> { vm.show("已保存"); onClose(true) }
-                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                        is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                     }
                 }
             }) { Text("保存") }
@@ -493,7 +495,7 @@ private fun WorldEntryEditor(
                         scope.launch {
                             when (val r = vm.api.deleteWorldEntry(cid, entry.id)) {
                                 is ApiResult.Success -> { vm.show("已删除"); onClose(true) }
-                                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                             }
                         }
                     }) { Text("删除") }

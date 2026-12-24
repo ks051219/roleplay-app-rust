@@ -22,6 +22,7 @@ const L7_FIRST_MESSAGE: &str = "以角色的身份自然开始这段对话；不
 /// 角色卡 post_history_instructions 的末尾注入块（每轮提示词最末的 system 消息，不落库、不显示）。
 pub(crate) const POST_HISTORY_PREFIX: &str = "[角色卡后置指令 · post_history_instructions]\n";
 const LIVENESS_RULES: &str = "[活人感]\n角色不是设定标签的扩写，也不是每轮都要表演情绪；按角色设定、关系史和当下状态选择反应。① 允许无感情、平淡、敷衍、只答事实；累了、忙或不想接话时可以直接回答或结束话题。② 不强制每轮有潜台词、停顿、动作、旧情绪或关心；有就自然出现，没有也可以。③ 不把“嘴硬心软/外冷内热”当通用模板；角色可以嘴硬但真心冷、外冷内也冷，也可以今天关心、明天没耐心。④ 不二值化：不是爱就全爱、狠就全狠；允许矛盾、摇摆、看情况、半冷半热、普通得没情绪。⑤ 共同过去、关系阶段和身份只作参考，不要求每轮提起，不强制推进关系或和解。⑥ 保留缺点、边界和不主动讨好的地方；不为了“活人感”硬加戏，也不为了冷而冷。⑦ 职业/身份只是背景，除非对方问或角色正在做，不必每轮围绕职业。⑧ 篇幅随对方的话和当下情绪：普通回复可以短、平淡，该多说时也不必凑字。";
+const TIME_AWARENESS_RULES: &str = "[时间感知]\n当前本地时间与历史消息前的时间戳均为设备本地时间（格式 YYYY-MM-DD HH:mm）。请据此判断消息间隔与跨天：相邻消息时间明显跳跃（如中午到晚上、隔天或更久）时，要意识到已经过了一段时间并自然反映在回应里，不能当作同一时间的连续对话；时间接近时保持连续。";
 
 fn env_i64(name: &str, default: i64) -> i64 {
     env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
@@ -471,6 +472,9 @@ pub(crate) fn entry_matches(keys: &[String], keysecondary: &[String], selective:
 }
 
 struct GreenEntry {
+    uid: String,
+    position: i64,
+    comment: String,
     keys: Vec<String>,
     keysecondary: Vec<String>,
     selective: bool,
@@ -482,18 +486,37 @@ struct GreenEntry {
     insert_position: i64,
     group: String,
     group_weight: i64,
+    insert_role: String,
 }
 
-/// 返回 (普通关键词条目文本, 聊天内深度插入条目 (文本, depth))。
-/// 支持：主/次级关键词组合、概率、分组权重（同组只取一条）、聊天内深度插入。
-fn green_entries(conn: &Connection, character_id: &str, scan_messages: &[String], budget_l2: i64) -> (Vec<String>, Vec<(String, i64)>) {
+/// 轻量相关性评分：主关键词命中数 * 3 + 副关键词命中数 * 2 + 标题（comment）命中 * 2。
+/// 只在已经通过关键词匹配、概率与分组权重的候选中排序，不改变原有的匹配/概率/分组语义。
+fn green_relevance_score(row: &GreenEntry, window: &[String]) -> i64 {
+    let count_hits = |keys: &[String]| -> i64 {
+        keys.iter().map(|k| norm_compare(k)).filter(|k| !k.is_empty())
+            .filter(|k| window.iter().any(|m| key_matches(k, m)))
+            .count() as i64
+    };
+    let primary = count_hits(&row.keys);
+    let secondary = count_hits(&row.keysecondary);
+    let title = norm_compare(&row.comment);
+    let title_hit = if !title.is_empty() && window.iter().any(|m| key_matches(&title, m)) { 1 } else { 0 };
+    primary * 3 + secondary * 2 + title_hit * 2
+}
+
+/// 返回 (普通关键词条目文本, 聊天内深度插入条目 (文本, depth, role))。
+/// 支持：主/次级关键词组合、概率、分组权重（同组只取一条）、聊天内深度插入，以及按相关性前缀召回。
+fn green_entries(conn: &Connection, character_id: &str, scan_messages: &[String], budget_l2: i64) -> (Vec<String>, Vec<(String, i64, String)>) {
     let mut out: Vec<String> = Vec::new();
-    let mut deep: Vec<(String, i64)> = Vec::new();
+    let mut deep: Vec<(String, i64, String)> = Vec::new();
     let Ok(mut stmt) = conn.prepare(
-        "SELECT uid, keys_json, keysecondary_json, selective, selective_logic, probability, scan_depth, content, insert_depth, insert_position, group_name, group_weight FROM world_entries WHERE character_id = ? AND constant = 0 AND disabled = 0 AND COALESCE(comment,'') <> '角色卡设定 · 历史后置指令' ORDER BY position ASC, uid ASC",
+        "SELECT uid, keys_json, keysecondary_json, selective, selective_logic, probability, scan_depth, content, insert_depth, insert_position, group_name, group_weight, insert_role, comment, position FROM world_entries WHERE character_id = ? AND constant = 0 AND disabled = 0 AND COALESCE(comment,'') <> '角色卡设定 · 历史后置指令' ORDER BY position ASC, uid ASC",
     ) else { return (out, deep); };
     let Ok(rows) = stmt.query_map(params![character_id], |row| {
         Ok(GreenEntry {
+            uid: row.get::<_, String>(0)?,
+            position: row.get::<_, i64>(14).unwrap_or(0),
+            comment: row.get::<_, String>(13).unwrap_or_default(),
             keys: serde_json::from_str::<Vec<String>>(&row.get::<_, String>(1)?).unwrap_or_default(),
             keysecondary: serde_json::from_str::<Vec<String>>(&row.get::<_, String>(2)?).unwrap_or_default(),
             selective: row.get::<_, i64>(3)? != 0,
@@ -505,6 +528,7 @@ fn green_entries(conn: &Connection, character_id: &str, scan_messages: &[String]
             insert_position: row.get::<_, i64>(9)?,
             group: row.get::<_, String>(10)?,
             group_weight: row.get::<_, i64>(11)?.max(1),
+            insert_role: row.get::<_, String>(12).unwrap_or_else(|_| "system".to_string()),
         })
     }) else { return (out, deep); };
     let normalized: Vec<String> = scan_messages.iter().map(|s| norm_compare(s)).collect();
@@ -536,14 +560,31 @@ fn green_entries(conn: &Connection, character_id: &str, scan_messages: &[String]
         }
         for &i in &idxs { if i != winner { keep[i] = false; } }
     }
+    // 在概率/分组选出的候选内按轻量相关性排序；同分回退原 position/uid 顺序。
+    let mut ranked: Vec<(i64, &GreenEntry)> = matched.iter().enumerate()
+        .filter(|(i, _)| keep[*i])
+        .map(|(_, r)| {
+            let start = normalized.len().saturating_sub(r.scan_depth.max(0) as usize);
+            let window = &normalized[start..];
+            (green_relevance_score(r, window), r)
+        })
+        .collect();
+    ranked.sort_by(|(sa, a), (sb, b)| {
+        sb.cmp(sa)
+            .then(a.position.cmp(&b.position))
+            .then(a.uid.cmp(&b.uid))
+    });
+    let max_entries = env_i64("WORLD_L2_MAX_ENTRIES", 5).max(0);
+    let mut emitted = 0i64;
     let mut running = 0i64;
-    for (i, r) in matched.iter().enumerate() {
-        if !keep[i] { continue; }
+    for (_, r) in ranked {
+        if max_entries > 0 && emitted >= max_entries { break; }
         let cost = estimate_tokens(&r.content);
         if running + cost > budget_l2 { continue; }
         running += cost;
+        emitted += 1;
         if r.insert_position == 4 {
-            deep.push((r.content.clone(), r.insert_depth));
+            deep.push((r.content.clone(), r.insert_depth, r.insert_role.clone()));
         } else {
             out.push(r.content.clone());
         }
@@ -927,6 +968,54 @@ fn user_display_name(conn: &Connection, character_id: &str) -> String {
     "你".to_string()
 }
 
+/// 解析消息时间：带偏移的 RFC3339 先归一到 UTC；不带时区的时间按 UTC 解释（与数据库 UTC 口径一致）。
+/// 支持 `T`/空格分隔、秒/毫秒/微秒/纳秒以及只到分钟的常见格式。
+pub(crate) fn parse_history_timestamp(created_at: &str) -> Option<DateTime<Utc>> {
+    let raw = created_at.trim();
+    if raw.is_empty() { return None; }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(raw, fmt) {
+            return Some(ndt.and_utc());
+        }
+    }
+    None
+}
+
+/// 把历史消息时间转成设备本地时间，并加 `[YYYY-MM-DD HH:mm] ` 前缀（保留原正文）。
+/// 无法解析时间时原样返回正文，避免旧消息/坏时间丢失内容。
+pub(crate) fn format_history_message(created_at: &str, content: &str) -> String {
+    match parse_history_timestamp(created_at) {
+        Some(dt) => {
+            let local = dt.with_timezone(&chrono::Local);
+            format!("[{}] {}", local.format("%Y-%m-%d %H:%M"), content)
+        }
+        None => content.to_string(),
+    }
+}
+
+/// 是否含有随时间变化的 {{time}}/{{date}} 宏（花括号内空白与大小写容错）。
+fn contains_time_macro(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start..];
+        let Some(end) = after.find("}}") else { return false; };
+        let key = after[2..end].trim().to_ascii_lowercase();
+        if key == "time" || key == "date" { return true; }
+        rest = &after[end + 2..];
+    }
+    false
+}
+
 /// 展开角色卡常用占位符：{{char}}、{{user}}、{{time}}、{{date}}、{{newline}}（大小写不敏感）。
 fn expand_macros(text: &str, char_name: &str, user_name: &str) -> String {
     if !text.contains("{{") { return text.to_string(); }
@@ -994,12 +1083,30 @@ pub(crate) fn prompt_messages_token_count(messages: &[Value]) -> i64 {
     messages.iter().map(prompt_message_tokens).sum()
 }
 
-/// 兼容回退：仅在 PHI 约束块确实位于 messages 末尾（`trailing_post_history`）时触发；
-/// 把所有非首条 system 内容按原顺序合并进最后一条 user，只保留首条 system，不重复注入；复杂 user
-/// content（OpenAI content parts 数组）保留原 parts 并追加文本 part。没有末尾 PHI 时返回 None。
-pub(crate) fn merge_trailing_post_history_into_user(messages: &[Value]) -> Option<Vec<Value>> {
-    trailing_post_history(messages)?;
-    let last_user = messages.iter().rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"))?;
+/// 通用结构回退：把所有非首条 system 内容按原顺序合并进最后一条 user，只保留首条 system，
+/// 不重复注入；复杂 user content（OpenAI content parts 数组）保留原 parts 并追加文本 part。
+/// 没有非首条 system 时返回 None。调用方仅在 provider 明确拒绝非首条 system 时使用。
+/// 供上游请求剥离 build_messages 内部使用的结构化消息标记，不发送给模型。
+pub(crate) fn strip_internal_message_markers(messages: &[Value]) -> Vec<Value> {
+    messages.iter().map(|message| {
+        let mut out = message.clone();
+        if let Some(obj) = out.as_object_mut() {
+            obj.remove("_dsh_current_user");
+            obj.remove("_dsh_deep_world");
+        }
+        out
+    }).collect()
+}
+
+fn is_current_user_message(message: &Value) -> bool {
+    message.get("_dsh_current_user").and_then(Value::as_bool) == Some(true)
+}
+
+pub(crate) fn merge_non_first_system_into_user(messages: &[Value]) -> Option<Vec<Value>> {
+    // 当前用户使用 build_messages 写入的结构化标记定位，禁止依赖用户可控正文前缀；
+    // 手工构造且无标记的旧消息才回退到最后一个 user。
+    let last_user = messages.iter().rposition(is_current_user_message)
+        .or_else(|| messages.iter().rposition(|m| m.get("role").and_then(Value::as_str) == Some("user")))?;
     let mut system_texts: Vec<String> = Vec::new();
     for (idx, m) in messages.iter().enumerate() {
         if idx == 0 || m.get("role").and_then(Value::as_str) != Some("system") { continue; }
@@ -1012,7 +1119,9 @@ pub(crate) fn merge_trailing_post_history_into_user(messages: &[Value]) -> Optio
         .filter(|(idx, m)| *idx == 0 || m.get("role").and_then(Value::as_str) != Some("system"))
         .map(|(_, m)| m.clone())
         .collect();
-    let user_pos = out.iter().rposition(|m| m.get("role").and_then(Value::as_str) == Some("user")).unwrap_or(last_user);
+    let user_pos = out.iter().rposition(is_current_user_message)
+        .or_else(|| out.iter().rposition(|m| m.get("role").and_then(Value::as_str) == Some("user")))
+        .unwrap_or(last_user);
     let suffix: String = system_texts.iter().map(|c| format!("\n\n{c}")).collect();
     let merged_value = match out[user_pos].get("content").cloned() {
         Some(Value::String(existing)) => Value::String(format!("{existing}{suffix}")),
@@ -1028,13 +1137,31 @@ pub(crate) fn merge_trailing_post_history_into_user(messages: &[Value]) -> Optio
     Some(out)
 }
 
-/// 回退合并 + 重新估算 token/当前输入预算：超预算返回既有 prompt_budget_exceeded 错误（不重试）。
-/// 没有末尾 PHI 时返回 Ok(None)；input_budget 为 None 时仅检查结构。
+/// 兼容回退：仅在 PHI 约束块确实位于 messages 末尾（`trailing_post_history`）时触发；
+/// 没有末尾 PHI 时返回 None。
+pub(crate) fn merge_trailing_post_history_into_user(messages: &[Value]) -> Option<Vec<Value>> {
+    trailing_post_history(messages)?;
+    merge_non_first_system_into_user(messages)
+}
+
+fn check_fallback_budget(merged: &[Value], input_budget: Option<i64>) -> Result<(), ApiError> {
+    if let Some(budget) = input_budget {
+        if prompt_messages_token_count(merged) > budget { return Err(prompt_budget_error()); }
+    }
+    Ok(())
+}
+
+/// PHI 专用回退合并：要求末尾 PHI，保留原有调用契约。
 pub(crate) fn phi_fallback_messages(messages: &[Value], input_budget: Option<i64>) -> Result<Option<Vec<Value>>, ApiError> {
     let Some(merged) = merge_trailing_post_history_into_user(messages) else { return Ok(None) };
-    if let Some(budget) = input_budget {
-        if prompt_messages_token_count(&merged) > budget { return Err(prompt_budget_error()); }
-    }
+    check_fallback_budget(&merged, input_budget)?;
+    Ok(Some(merged))
+}
+
+/// 通用非首条 system 回退（含无 PHI 的普通聊天）：合并所有非首条 system，保留原顺序与预算校验。
+pub(crate) fn non_first_system_fallback_messages(messages: &[Value], input_budget: Option<i64>) -> Result<Option<Vec<Value>>, ApiError> {
+    let Some(merged) = merge_non_first_system_into_user(messages) else { return Ok(None) };
+    check_fallback_budget(&merged, input_budget)?;
     Ok(Some(merged))
 }
 
@@ -1178,6 +1305,10 @@ pub(crate) fn build_messages_with_effective_budget_detail(
         options_enabled && presentation_mode != "chat",
         if presentation_mode == "chat" { "off" } else { hook_mode },
     );
+    let current_time_note = format!(
+        "[当前本地时间]\n当前本地时间：{}（设备本地时区）。",
+        chrono::Local::now().format("%Y-%m-%d %H:%M")
+    );
 
     let mut blocks: HashMap<&str, String> = HashMap::new();
     let mut mode_reminder = String::new();
@@ -1206,18 +1337,18 @@ pub(crate) fn build_messages_with_effective_budget_detail(
     }
 
     let mut blue_texts: Vec<String> = Vec::new();
-    let mut blue_deep: Vec<(String, i64)> = Vec::new();
+    let mut blue_deep: Vec<(String, i64, String)> = Vec::new();
     if layer_enabled("L1") {
-        if let Ok(mut stmt) = conn.prepare("SELECT content, insert_depth, insert_position FROM world_entries WHERE character_id = ? AND constant = 1 AND disabled = 0 AND COALESCE(comment,'') <> '角色卡设定 · 历史后置指令' ORDER BY position ASC, uid ASC") {
-            if let Ok(rows) = stmt.query_map(params![character_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))) {
+        if let Ok(mut stmt) = conn.prepare("SELECT content, insert_depth, insert_position, insert_role FROM world_entries WHERE character_id = ? AND constant = 1 AND disabled = 0 AND COALESCE(comment,'') <> '角色卡设定 · 历史后置指令' ORDER BY position ASC, uid ASC") {
+            if let Ok(rows) = stmt.query_map(params![character_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?, row.get::<_, String>(3).unwrap_or_else(|_| "system".to_string())))) {
                 // A4：常驻世界书超过预算时保留排在前面的完整条目，其余本轮不发（不报错）。
                 let cap = env_i64("BUDGET_L1", 1200).max(0);
                 let mut used = 0i64;
-                for (content, insert_depth, insert_position) in rows.flatten() {
+                for (content, insert_depth, insert_position, insert_role) in rows.flatten() {
                     let cost = estimate_tokens(&content);
                     if used + cost > cap { break; }
                     used += cost;
-                    if insert_position == 4 { blue_deep.push((content, insert_depth)); } else { blue_texts.push(content); }
+                    if insert_position == 4 { blue_deep.push((content, insert_depth, insert_role)); } else { blue_texts.push(content); }
                 }
             }
         }
@@ -1228,11 +1359,11 @@ pub(crate) fn build_messages_with_effective_budget_detail(
 
     let mut scan_messages: Vec<String> = history_rows.iter().map(|(_, c)| c.clone()).collect();
     scan_messages.push(user_text.to_string());
-    let (green_texts, green_deep): (Vec<String>, Vec<(String, i64)>) = if layer_enabled("L2") { green_entries(conn, character_id, &scan_messages, budget_l2) } else { (Vec::new(), Vec::new()) };
-    let mut deep_entries: Vec<(String, i64)> = Vec::new();
+    let (green_texts, green_deep): (Vec<String>, Vec<(String, i64, String)>) = if layer_enabled("L2") { green_entries(conn, character_id, &scan_messages, budget_l2) } else { (Vec::new(), Vec::new()) };
+    let mut deep_entries: Vec<(String, i64, String)> = Vec::new();
     deep_entries.extend(blue_deep);
     deep_entries.extend(green_deep);
-    let deep_cost: i64 = deep_entries.iter().map(|(c, _)| estimate_tokens(c) + 4).sum();
+    let deep_cost: i64 = deep_entries.iter().map(|(c, _, _)| estimate_tokens(c) + 4).sum();
 
     let self_texts: Vec<String> = if layer_enabled("L3") {
         let mut out = Vec::new();
@@ -1357,6 +1488,10 @@ pub(crate) fn build_messages_with_effective_budget_detail(
             if !traits.is_empty() {
                 l5_core.push(format!("性格：{traits}"));
             }
+            let personality = seed_text_scalar(seed.get("personality_description"), 2000);
+            if !personality.is_empty() {
+                l5_core.push(format!("性格与人物描述（固定）：{personality}"));
+            }
             let boundaries = seed_text_scalar(seed.get("boundaries"), 400);
             if !boundaries.is_empty() {
                 l5_core.push(format!("底线：{boundaries}"));
@@ -1385,11 +1520,15 @@ pub(crate) fn build_messages_with_effective_budget_detail(
                 }
             }
         }
-        if let Ok((status, life)) = conn.query_row("SELECT current_status, life_line FROM character_states WHERE character_id = ?", params![character_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
-            if !status.trim().is_empty() { let text: String = status.trim().chars().take(200).collect(); l5_temp.push(format!("当前状态：{text}（只作此刻背景，自然融入，不要每轮解释）")); }
+        // 当前状态统一由 life_api::current_context_text 提供（手动新鲜 > 近 8 小时聊天 activity > 作息），
+        // 这里不再直接读取/注入 raw current_status，避免与作息“正在睡觉/休息中”冲突。
+        if let Ok(life) = conn.query_row("SELECT life_line FROM character_states WHERE character_id = ?", params![character_id], |row| row.get::<_, String>(0)) {
             if !life.trim().is_empty() { let text: String = life.trim().chars().take(300).collect(); l5_temp.push(format!("当前生活线：{text}（只作此刻背景，不要一次性全部说出）")); }
         }
-        let now_ctx = crate::life_api::current_context_text(conn, character_id);
+        // 只有当前快照实际含非空 current_status 时才省略 life_api 的当前状态，避免空状态/remove 后
+        // 兜底状态也被一并省略，同时避免同一状态重复注入两次。
+        let omit_status = chat_id.map(|ch| crate::state_api::chat_snapshot_current_status_nonempty(conn, character_id, ch)).unwrap_or(false);
+        let now_ctx = crate::life_api::current_context_text_for_chat_opts(conn, character_id, chat_id, omit_status);
         if !now_ctx.is_empty() { l5_temp.push(now_ctx); }
         let rel_ctx = crate::relations_api::prompt_relations_text(conn, character_id, None);
         if !rel_ctx.is_empty() { l5_background.push(rel_ctx); }
@@ -1513,6 +1652,7 @@ pub(crate) fn build_messages_with_effective_budget_detail(
     let mut reserved = blocks.values().map(|s| estimate_tokens(s)).sum::<i64>()
         + estimate_tokens(&mode_reminder) + estimate_tokens(&persona_note) + estimate_tokens(&lexicon_note)
         + estimate_tokens(&presentation_note) + estimate_tokens(user_text) + estimate_tokens(LIVENESS_RULES)
+        + estimate_tokens(&current_time_note) + estimate_tokens(TIME_AWARENESS_RULES)
         + estimate_tokens(&growth_axes_note) + deep_cost + estimate_tokens(&phi_block);
     let l7_full_cost = estimate_tokens(L7_FIRST_MESSAGE);
     let l7_on = layer_enabled("L7") && !has_history && budget_l7 > 0 && l7_full_cost <= budget_l7;
@@ -1644,18 +1784,35 @@ pub(crate) fn build_messages_with_effective_budget_detail(
         }
     }
 
-    let mut system = blocks.get("L0").cloned().unwrap_or_default();
-    if !persona_note.is_empty() { system.push_str(&persona_note); system.push('\n'); }
-    if !lexicon_note.is_empty() { system.push_str(&lexicon_note); system.push('\n'); }
-    for layer in ["L1", "L2", "L3", "L4", "L5"] { if let Some(b) = blocks.get(layer) { system.push_str(b); } }
-    if let Some(b) = blocks.get("EX") { system.push_str(b); system.push('\n'); }
-    if layer_enabled("L0") { system.push_str(LIVENESS_RULES); system.push('\n'); }
-    if !mode_reminder.is_empty() { system.push_str(&mode_reminder); system.push('\n'); }
-    if !presentation_note.is_empty() { system.push_str(&presentation_note); system.push('\n'); }
-    if !growth_axes_note.is_empty() { system.push_str(&growth_axes_note); system.push('\n'); }
+    // 前缀缓存重排：固定块留作首条稳定 system；L2/L4/L5、成长轴、当前时间/时间规则以及含 {{time}}/{{date}}
+    // 的文本放到历史之后、当前用户消息之前，作为独立 system 消息。内容、标签与内部顺序保持原样。
+    let mut stable_system = String::new();
+    let mut dynamic_system = String::new();
+    {
+        let mut push_piece = |text: String, force_dynamic: bool| {
+            if text.is_empty() { return; }
+            if force_dynamic || contains_time_macro(&text) { dynamic_system.push_str(&text); }
+            else { stable_system.push_str(&text); }
+        };
+        if let Some(b) = blocks.get("L0") { push_piece(b.clone(), false); }
+        if !persona_note.is_empty() { let mut p = persona_note.clone(); p.push('\n'); push_piece(p, false); }
+        if !lexicon_note.is_empty() { let mut p = lexicon_note.clone(); p.push('\n'); push_piece(p, false); }
+        if let Some(b) = blocks.get("L1") { push_piece(b.clone(), false); }
+        if let Some(b) = blocks.get("L2") { push_piece(b.clone(), true); }
+        if let Some(b) = blocks.get("L3") { push_piece(b.clone(), false); }
+        if let Some(b) = blocks.get("L4") { push_piece(b.clone(), true); }
+        if let Some(b) = blocks.get("L5") { push_piece(b.clone(), true); }
+        if let Some(b) = blocks.get("EX") { let mut p = b.clone(); p.push('\n'); push_piece(p, false); }
+        { let mut p = current_time_note.clone(); p.push('\n'); push_piece(p, true); }
+        { let mut p = TIME_AWARENESS_RULES.to_string(); p.push('\n'); push_piece(p, true); }
+        if layer_enabled("L0") { let mut p = LIVENESS_RULES.to_string(); p.push('\n'); push_piece(p, false); }
+        if !mode_reminder.is_empty() { let mut p = mode_reminder.clone(); p.push('\n'); push_piece(p, false); }
+        if !presentation_note.is_empty() { let mut p = presentation_note.clone(); p.push('\n'); push_piece(p, false); }
+        if !growth_axes_note.is_empty() { let mut p = growth_axes_note.clone(); p.push('\n'); push_piece(p, true); }
+    }
 
     let mut messages: Vec<Value> = Vec::new();
-    if !system.is_empty() { messages.push(json!({"role": "system", "content": system})); }
+    if !stable_system.is_empty() { messages.push(json!({"role": "system", "content": stable_system})); }
     let kept_history = kept.get("L6").cloned().unwrap_or_default();
     let history_start = history_items.len().saturating_sub(kept_history.len());
     let mut conv: Vec<Value> = Vec::new();
@@ -1664,17 +1821,27 @@ pub(crate) fn build_messages_with_effective_budget_detail(
         conv.push(json!({"role": role, "content": text}));
     }
     if l7_active { conv.push(json!({"role": "user", "content": l7_text})); }
-    conv.push(json!({"role": "user", "content": user_text}));
+    conv.push(json!({"role": "user", "content": user_text, "_dsh_current_user": true}));
+    // 动态 system 放在历史之后、当前用户消息之前；先插入，深度世界书再基于更新后的消息序列计算 slot，
+    // 这样 insert_depth=1/2 相对当前用户的消息距离不因动态 system 额外偏移。
+    if !dynamic_system.is_empty() {
+        let user_index = conv.iter().rposition(|m| {
+            m.get("role").and_then(Value::as_str) == Some("user")
+                && m.get("content").and_then(Value::as_str) == Some(user_text)
+        }).unwrap_or_else(|| conv.len().saturating_sub(1));
+        conv.insert(user_index, json!({"role": "system", "content": dynamic_system}));
+    }
     // 世界书「聊天内按深度插入」：depth=0 在最末（当前用户消息之后），depth=1 在当前用户消息之前；超出则放在最前。
     if !deep_entries.is_empty() && !conv.is_empty() {
         let base_len = conv.len() as i64;
-        let mut slots: Vec<(usize, usize, String)> = deep_entries.iter().enumerate().map(|(i, (content, depth))| {
+        let mut slots: Vec<(usize, usize, String, String)> = deep_entries.iter().enumerate().map(|(i, (content, depth, role))| {
             let back = (*depth).clamp(0, base_len) as usize;
-            (base_len as usize - back, i, content.clone())
+            (base_len as usize - back, i, content.clone(), role.clone())
         }).collect();
         slots.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-        for (idx, _, content) in slots {
-            conv.insert(idx, json!({"role": "system", "content": format!("[世界书补充]\n{}\n", content)}));
+        for (idx, _, content, role) in slots {
+            let role = match role.as_str() { "user" => "user", "assistant" => "assistant", _ => "system" };
+            conv.insert(idx, json!({"role": role, "content": format!("[世界书补充]\n{}\n", content)}));
         }
     }
     messages.extend(conv);
@@ -1789,6 +1956,18 @@ mod tests {
             "INSERT INTO chats(id,character_id,title,kind,theater_status,created_at,updated_at) VALUES(?,?,'小剧场','theater','active','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
             params![id, cid],
         ).unwrap();
+    }
+
+    fn insert_all_day_sleep_schedule(conn: &Connection, cid: &str) {
+        for wd in 1..=7 {
+            for (suffix, start, end) in [("day", "00:00", "23:59"), ("night", "23:59", "00:00")] {
+                conn.execute(
+                    "INSERT INTO character_life_schedule(id,character_id,weekday,start_time,end_time,activity,availability,allow_proactive,created_at,updated_at) \
+                     VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    params![format!("sleep-{wd}-{suffix}"), cid, wd, start, end, "睡觉", "sleeping", 0i64, "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z"],
+                ).unwrap();
+            }
+        }
     }
 
     fn prompt_cfg() -> PromptModes {
@@ -2037,9 +2216,10 @@ mod tests {
                 params![id, "c1", "p1", field, value, norm, status, confidence, evidence, "2026-01-01T00:00:00.000Z", origin],
             ).unwrap();
         }
+        let fresh_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         conn.execute(
-            "INSERT INTO character_states(character_id,current_status,life_line) VALUES(?,?,?)",
-            params!["c1", "刚下班", "准备搬家"],
+            "INSERT INTO character_states(character_id,current_status,life_line,status_updated_at) VALUES(?,?,?,?)",
+            params!["c1", "刚下班", "准备搬家", fresh_at],
         ).unwrap();
         // 状态快照必须有 chat 与 state_defs 才会进入提示词；它属于临时状态层。
         conn.execute("INSERT INTO chats(id,character_id,title) VALUES(?,?,?)", params!["ch1", "c1", "状态测试"]).unwrap();
@@ -2051,8 +2231,8 @@ mod tests {
         conn.execute("INSERT INTO growth_goals(id,character_id,title,detail,status) VALUES(?,?,?,?,?)", params!["g1", "c1", "学画画", "", "active"]).unwrap();
 
         let messages = build_messages(&conn, "c1", Some("ch1"), "你好", &[], "chat", false, "off", Some(8000), Some(500), &[]).unwrap();
-        let system = messages.iter().find(|m| m["role"].as_str() == Some("system"))
-            .and_then(|m| m["content"].as_str()).expect("system message");
+        let system_full = system_content(&messages);
+        let system = system_full.as_str();
         let core = system.find(L5_CORE_HEADER).expect("core header");
         let stable = system.find(L5_STABLE_HEADER).expect("stable header");
         let recent = system.find(L5_RECENT_HEADER).expect("recent header");
@@ -2071,6 +2251,8 @@ mod tests {
         assert!(temp_block.contains("准备搬家"));
         assert!(temp_block.contains("此刻背景"));
         assert!(temp_block.contains("只作此刻背景"));
+        assert!(temp_block.contains("当前状态：刚下班"));
+        assert_eq!(temp_block.matches("当前状态：").count(), 1, "统一当前状态只能出现一次");
         // 当前状态快照必须在临时状态层，不能落在稳定层、近期变化层或关系/共同背景层。
         assert!(temp_block.contains("【当前状态快照】"));
         assert!(temp_block.contains("当前心情：平静"));
@@ -2089,6 +2271,66 @@ mod tests {
         assert!(!temp_block.contains("学画画"));
         // 低置信 inferred 候选不进入近期变化。
         assert!(!system.contains("低置信旧候选"));
+    }
+
+    #[test]
+    fn prompt_keeps_one_current_status_when_snapshot_is_empty_or_removed() {
+        let (_env_lock, _env) = EnvGuard::lock();
+        let db = TempDb::new();
+        let conn = db.conn();
+        conn.execute("INSERT INTO characters(id,name,seed_json) VALUES('c1','测试角色','{}')", []).unwrap();
+        conn.execute("INSERT INTO chats(id,character_id,title,kind) VALUES('ch1','c1','状态测试','normal')", []).unwrap();
+        crate::state_api::ensure_default_state_defs(&conn, "c1").unwrap();
+        let system_for = |conn: &Connection| -> String {
+            let messages = build_messages(conn, "c1", Some("ch1"), "你好", &[], "chat", false, "off", Some(8000), Some(500), &[]).unwrap();
+            system_content(&messages)
+        };
+        // 默认模板 current_status 初始为空：快照不输出，生活上下文的作息兜底仍应提供一个当前状态。
+        let s1 = system_for(&conn);
+        assert!(s1.contains("当前状态："), "空状态快照时应保留 life_api 兜底状态: {s1}");
+        assert_eq!(s1.matches("当前状态：").count(), 1, "默认模板空状态只出现一个当前状态");
+        // remove/null 后也如此：快照不显示空值，兜底仍提供一个当前状态，且不复活旧值。
+        conn.execute("UPDATE chats SET state_initialized=1 WHERE id='ch1'", []).unwrap();
+        conn.execute("INSERT INTO state_values(chat_id,name,value_json,updated_at) VALUES('ch1','current_status','null','2026-12-23T00:00:00.000Z')", []).unwrap();
+        let s2 = system_for(&conn);
+        assert!(s2.contains("当前状态："), "remove 为空时仍应保留兜底状态: {s2}");
+        assert_eq!(s2.matches("当前状态：").count(), 1, "remove 后提示词仍只有一个当前状态");
+        assert!(!s2.contains("旧状态"));
+    }
+
+    #[test]
+    fn l5_unified_current_status_manual_fresh_then_expired_against_sleep_schedule() {
+        let db = TempDb::new();
+        let conn = db.conn();
+        conn.execute("INSERT INTO characters(id,name,seed_json) VALUES(?,?,?)",
+            params!["c1", "测试角色", r#"{"identity":"学生"}"#]).unwrap();
+        insert_all_day_sleep_schedule(&conn, "c1");
+        let fresh_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        conn.execute(
+            "INSERT INTO character_states(character_id,current_status,life_line,status_updated_at) VALUES(?,?,?,?)",
+            params!["c1", "上班", "测试生活线", fresh_at],
+        ).unwrap();
+        let system = |conn: &Connection| -> String {
+            let messages = build_messages(conn, "c1", None, "你好", &[], "chat", false, "off", Some(8000), Some(500), &[]).unwrap();
+            system_content(&messages)
+        };
+
+        // 手动未过期 + 作息睡觉：只注入手动状态，不注入“正在睡觉/休息中”。
+        let s1 = system(&conn);
+        assert!(s1.contains("当前状态：上班"), "fresh manual status should be injected: {s1}");
+        assert_eq!(s1.matches("当前状态：").count(), 1, "统一状态只能出现一次");
+        assert!(!s1.contains("正在睡觉"));
+        assert!(!s1.contains("休息中"));
+        assert!(!s1.contains("当前状态：睡觉"));
+
+        // 手动超过 8 小时：回退作息睡觉，不再注入过期“上班”。
+        let old_at = (Utc::now() - chrono::Duration::hours(9)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        conn.execute("UPDATE character_states SET status_updated_at=? WHERE character_id='c1'", params![old_at]).unwrap();
+        let s2 = system(&conn);
+        assert!(s2.contains("当前状态：睡觉"), "expired manual should fall back to sleep schedule: {s2}");
+        assert_eq!(s2.matches("当前状态：").count(), 1, "统一状态只能出现一次");
+        assert!(!s2.contains("上班"), "expired manual must not be injected: {s2}");
+        assert!(!s2.contains("当前状态：上班"));
     }
 
     #[test]
@@ -2149,14 +2391,14 @@ mod tests {
                 params![id, "c1", "p1", field, value, norm, status, confidence, evidence, "2026-01-01T00:00:00.000Z", origin],
             ).unwrap();
         }
-        conn.execute("INSERT INTO character_states(character_id,current_status,life_line) VALUES(?,?,?)", params!["c1", "临时状态内容", ""]).unwrap();
+        // 当前状态不再由 L5 直接注入；这里把“临时状态内容”放在仍保留的 life_line 中，确保预算测试仍覆盖临时状态层。
+        conn.execute("INSERT INTO character_states(character_id,current_status,life_line) VALUES(?,?,?)", params!["c1", "", "临时状态内容"]).unwrap();
         conn.execute("INSERT INTO growth_goals(id,character_id,title,detail,status) VALUES(?,?,?,?,?)", params!["g1", "c1", "学画画", "", "active"]).unwrap();
 
         // 先在完整 L5 预算下取到各层块的实际 token 成本。
         env.set("BUDGET_L5", "1400");
         let full_messages = build_messages(&conn, "c1", None, "你好", &[], "chat", false, "off", Some(8000), Some(500), &[]).unwrap();
-        let full_system = full_messages.iter().find(|m| m["role"].as_str() == Some("system"))
-            .and_then(|m| m["content"].as_str()).expect("system message").to_string();
+        let full_system = system_content(&full_messages);
         let core_start = full_system.find(L5_CORE_HEADER).expect("core header");
         let stable_start = full_system.find(L5_STABLE_HEADER).expect("stable header");
         let recent_start = full_system.find(L5_RECENT_HEADER).expect("recent header");
@@ -2173,8 +2415,8 @@ mod tests {
         let tight_budget = core_cost + recent_cost + temp_cost;
         env.set("BUDGET_L5", &tight_budget.to_string());
         let tight_messages = build_messages(&conn, "c1", None, "你好", &[], "chat", false, "off", Some(8000), Some(500), &[]).unwrap();
-        let tight_system = tight_messages.iter().find(|m| m["role"].as_str() == Some("system"))
-            .and_then(|m| m["content"].as_str()).expect("system message");
+        let tight_full = system_content(&tight_messages);
+        let tight_system = tight_full.as_str();
         let tight_core = tight_system.find(L5_CORE_HEADER).expect("core header should be kept");
         assert!(tight_system[tight_core..].contains("核心锚点不撒谎"));
         assert!(!tight_system.contains(L5_STABLE_HEADER), "放不下的稳定层应被截断");
@@ -2235,10 +2477,10 @@ mod tests {
 
     fn system_content(messages: &[Value]) -> String {
         messages.iter()
-            .find(|m| m["role"].as_str() == Some("system"))
-            .and_then(|m| m["content"].as_str())
-            .unwrap_or("")
-            .to_string()
+            .filter(|m| m["role"].as_str() == Some("system"))
+            .filter_map(|m| m["content"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]
@@ -2527,6 +2769,78 @@ mod tests {
         ).err().expect("超过 65536 tokens 总预算上限必须明确报错，而不是保存半句");
         assert_eq!(err.code, "prompt_budget_exceeded");
         assert!(err.message.contains("上下文预算不足"), "message={}", err.message);
+    }
+
+    #[test]
+    fn prompt_injects_current_local_time_and_time_jump_rules() {
+        let (_env_lock, _env) = EnvGuard::lock();
+        let db = TempDb::new();
+        let conn = db.conn();
+        conn.execute(
+            "INSERT INTO characters(id,name,seed_json,age) VALUES('c1','测试角色','{}',25)",
+            [],
+        ).unwrap();
+        let messages = build_messages(&conn, "c1", None, "现在几点？", &[], "chat", false, "off", Some(8000), Some(500), &[]).unwrap();
+        let system = system_content(&messages);
+        assert!(system.contains("[当前本地时间]") && system.contains("当前本地时间："), "应注入当前本地时间: {system}");
+        assert!(system.contains("设备本地时区"), "应说明本地时区口径: {system}");
+        assert!(system.contains("[时间感知]"), "应注入时间感知规则: {system}");
+        assert!(system.contains("明显跳跃") && system.contains("不能当作同一时间的连续对话"), "应包含时间跳跃规则: {system}");
+    }
+
+    #[test]
+    fn format_history_message_adds_local_timestamp_and_preserves_content() {
+        let formatted = format_history_message("2026-12-23T15:10:00.000Z", "第一行\n第二行");
+        assert!(formatted.starts_with('[') && formatted.contains("] 第一行\n第二行"), "历史消息应带本地时间前缀并保留正文: {formatted}");
+        let bracket = formatted.split(']').next().unwrap_or("");
+        let stamp = bracket.trim_start_matches('[');
+        let parts: Vec<&str> = stamp.split(' ').collect();
+        assert_eq!(parts.len(), 2, "时间戳格式应为 YYYY-MM-DD HH:mm: {formatted}");
+        assert_eq!(parts[0].len(), 10, "日期部分长度: {formatted}");
+        assert_eq!(parts[1].len(), 5, "时间部分长度: {formatted}");
+        assert_eq!(format_history_message("not-a-time", "保留原文"), "保留原文", "坏时间不得丢正文");
+        assert_eq!(format_history_message("", "无时间也保留"), "无时间也保留");
+    }
+
+    #[test]
+    fn parse_history_timestamp_treats_naive_as_utc_and_supports_common_formats() {
+        let offset = parse_history_timestamp("2026-12-23T15:10:00+08:00").unwrap();
+        let zulu = parse_history_timestamp("2026-12-23T07:10:00Z").unwrap();
+        assert_eq!(offset, zulu, "带时区时间应归一为同一 UTC 瞬间");
+        assert_eq!(offset.format("%Y-%m-%d %H:%M").to_string(), "2026-12-23 07:10");
+        for raw in [
+            "2026-12-23T15:10:00.123",
+            "2026-12-23 15:10:00.456",
+            "2026-12-23T15:10:00",
+            "2026-12-23T15:10",
+            "2026-12-23 15:10",
+            "2026-12-23 15:10:00",
+        ] {
+            let parsed = parse_history_timestamp(raw).unwrap_or_else(|| panic!("应解析无时区时间: {raw}"));
+            assert_eq!(parsed.format("%Y-%m-%d %H:%M").to_string(), "2026-12-23 15:10", "无时区按 UTC 解释: {raw}");
+        }
+        let expected_local = offset.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string();
+        assert_eq!(format_history_message("2026-12-23T15:10:00+08:00", "内容"), format!("[{expected_local}] 内容"));
+    }
+
+    #[test]
+    fn build_messages_keeps_timestamp_prefix_in_history_messages() {
+        let (_env_lock, _env) = EnvGuard::lock();
+        let db = TempDb::new();
+        let conn = db.conn();
+        conn.execute(
+            "INSERT INTO characters(id,name,seed_json,age) VALUES('c1','测试角色','{}',25)",
+            [],
+        ).unwrap();
+        let history = vec![
+            ("user".to_string(), format_history_message("2026-12-23T04:10:00.000Z", "中午的消息")),
+            ("assistant".to_string(), format_history_message("2026-12-23T14:44:00.000Z", "晚上的回复")),
+        ];
+        let messages = build_messages(&conn, "c1", None, "现在呢", &history, "chat", false, "off", Some(8000), Some(500), &[]).unwrap();
+        let hist_text: String = messages.iter().filter_map(|m| m["content"].as_str())
+            .filter(|c| c.contains("中午的消息") || c.contains("晚上的回复")).collect::<Vec<_>>().join("\n");
+        assert!(hist_text.contains("] 中午的消息") && hist_text.contains("] 晚上的回复"), "历史消息保留时间前缀: {hist_text}");
+        assert!(hist_text.matches('[').count() >= 2, "每轮历史时间戳应存在: {hist_text}");
     }
 
     #[test]
@@ -2968,6 +3282,70 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn generic_non_first_system_fallback_merges_without_phi_and_checks_budget() {
+        let messages = vec![
+            json!({"role":"system","content":"主系统"}),
+            json!({"role":"user","content":"历史问题"}),
+            json!({"role":"assistant","content":"历史回答"}),
+            json!({"role":"user","content":"当前问题"}),
+            json!({"role":"system","content":"[L5 人格档案]\n动态内容一"}),
+            json!({"role":"system","content":"[L2 世界设定补充]\n动态内容二"}),
+        ];
+        let merged = super::non_first_system_fallback_messages(&messages, None).unwrap().expect("无 PHI 的非首条 system 也应可回退");
+        assert!(merged.iter().skip(1).all(|m| m["role"].as_str() != Some("system")), "回退后不得残留非首条 system");
+        assert_eq!(merged[0]["content"], json!("主系统"));
+        let last = merged.last().unwrap();
+        assert_eq!(last["role"], json!("user"));
+        let text = last["content"].as_str().unwrap();
+        let p1 = text.find("当前问题").unwrap();
+        let p2 = text.find("动态内容一").unwrap();
+        let p3 = text.find("动态内容二").unwrap();
+        assert!(p1 < p2 && p2 < p3, "应按原顺序合并进最后一条 user: {text}");
+        let tokens = super::prompt_messages_token_count(&merged);
+        assert!(super::non_first_system_fallback_messages(&messages, Some(tokens)).unwrap().is_some(), "合并后等于预算应允许");
+        let err = super::non_first_system_fallback_messages(&messages, Some(tokens - 1)).unwrap_err();
+        assert_eq!(err.code, "prompt_budget_exceeded", "合并后超预算应返回既有错误");
+    }
+
+
+    #[test]
+    fn fallback_merges_current_user_not_deep_user_entry_and_phi_path_regression() {
+        let (_env_lock, _env) = EnvGuard::lock();
+        let db = TempDb::new();
+        let conn = db.conn();
+        conn.execute("INSERT INTO characters(id,name,seed_json,age) VALUES('c1','回退位置角色','{}',25)", []).unwrap();
+        conn.execute(
+            "INSERT INTO world_entries(id,character_id,uid,keys_json,content,constant,disabled,position,scan_depth,insert_depth,insert_position,insert_role,created_at,updated_at) VALUES('deep-user','c1','deep-user','[\"深插\"]','DEEP_USER_BODY',0,0,100,4,0,4,'user','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
+            [],
+        ).unwrap();
+        let user_text = "[世界书补充]\n深插真实问题";
+        let messages = build_messages(&conn, "c1", None, user_text, &[], "chat", false, "off", Some(8000), Some(500), &[]).unwrap();
+        assert!(messages.iter().filter(|m| m["role"] == "user").count() >= 2, "当前用户 + 深度 user 条目均存在");
+        assert_eq!(messages.last().unwrap()["role"], json!("user"), "depth=0 的 user 深度条目应在当前用户之后");
+        assert!(messages.last().unwrap()["content"].as_str().unwrap().starts_with("[世界书补充]\nDEEP_USER_BODY"));
+
+        let merged = super::non_first_system_fallback_messages(&messages, None).unwrap().expect("无 PHI 通用回退应成功");
+        let deep_msg = merged.iter().find(|m| m["content"].as_str().map(|c| c.contains("DEEP_USER_BODY")).unwrap_or(false)).expect("深度 user 条目应保留");
+        assert_eq!(deep_msg["role"], json!("user"));
+        assert!(deep_msg["content"].as_str().unwrap().starts_with("[世界书补充]\n"), "深度 user 条目不得被改写或合并");
+        let current = merged.iter().find(|m| m["role"] == "user" && m["content"].as_str().map(|c| c.contains("深插真实问题") && !c.contains("DEEP_USER_BODY")).unwrap_or(false)).expect("当前用户消息应合并动态内容");
+        let text = current["content"].as_str().unwrap();
+        assert!(text.contains("当前本地时间："), "动态 system 应合并进当前用户而不是深度 user 条目: {text}");
+        assert!(!text.contains("DEEP_USER_BODY"), "深度 user 正文不得被并入当前用户");
+
+        let mut with_phi = messages.clone();
+        with_phi.push(json!({"role":"system","content":format!("{POST_HISTORY_PREFIX}PHI尾部规则")}));
+        let merged_phi = super::phi_fallback_messages(&with_phi, None).unwrap().expect("PHI 回退应成功");
+        let deep_phi = merged_phi.iter().find(|m| m["content"].as_str().map(|c| c.contains("DEEP_USER_BODY")).unwrap_or(false)).unwrap();
+        assert!(deep_phi["content"].as_str().unwrap().starts_with("[世界书补充]\n"), "PHI 回退也必须保留深度 user 条目位置与内容");
+        let current_phi = merged_phi.iter().find(|m| m["role"] == "user" && m["content"].as_str().map(|c| c.contains("深插真实问题") && !c.contains("DEEP_USER_BODY")).unwrap_or(false)).unwrap();
+        let phi_text = current_phi["content"].as_str().unwrap();
+        assert!(phi_text.contains("PHI尾部规则") && phi_text.contains("当前本地时间："), "PHI 与动态 system 都应合并到当前用户: {phi_text}");
+        assert!(!phi_text.contains("DEEP_USER_BODY"));
+    }
+
     #[test]
     fn merge_trailing_post_history_into_user_moves_tail_block_without_duplication() {
         let messages = vec![
@@ -3168,6 +3546,217 @@ mod tests {
         let unknown = presentation_instruction(&cfg, "unknown_mode", false, "off");
         assert!(unknown.contains("当前呈现：聊天"));
         assert!(!unknown.contains("亲密余韵"), "非法 mode 不得落 afterglow：{unknown}");
+    }
+
+    #[test]
+    fn seed_personality_description_is_injected_while_empty_speech_style_is_omitted() {
+        let (_env_lock, _env) = EnvGuard::lock();
+        let db = TempDb::new();
+        let conn = db.conn();
+        let seed = r#"{"identity":"学生","speech_style":"","personality_description":"安静但观察细致，遇事先想再开口。","traits":["安静"],"boundaries":"不说谎","weakness":"怕黑","anchors":[]}"#;
+        conn.execute("INSERT INTO characters(id,name,seed_json,age) VALUES('c1','新导入角色',?,25)", params![seed]).unwrap();
+        let messages = build_messages(&conn, "c1", None, "你好", &[], "chat", false, "off", Some(8000), Some(500), &[]).unwrap();
+        let system = system_content(&messages);
+        assert!(system.contains("性格与人物描述（固定）：安静但观察细致"), "personality 应作为人物描述注入: {system}");
+        assert!(!system.contains("说话方式（固定）："), "空的 speech_style 不应注入: {system}");
+    }
+
+    #[test]
+    fn legacy_seed_speech_style_remains_supported() {
+        let (_env_lock, _env) = EnvGuard::lock();
+        let db = TempDb::new();
+        let conn = db.conn();
+        let seed = r#"{"identity":"旧角色","speech_style":"轻声慢语","traits":["温柔"],"boundaries":"不说谎","weakness":"怕黑","anchors":[]}"#;
+        conn.execute("INSERT INTO characters(id,name,seed_json,age) VALUES('c-old','旧角色',?,25)", params![seed]).unwrap();
+        let messages = build_messages(&conn, "c-old", None, "你好", &[], "chat", false, "off", Some(8000), Some(500), &[]).unwrap();
+        assert!(system_content(&messages).contains("说话方式（固定）：轻声慢语"), "旧角色旧数据里的 speech_style 仍需兼容注入");
+    }
+
+    #[test]
+    fn deep_world_entry_role_maps_to_message_role() {
+        let (_env_lock, _env) = EnvGuard::lock();
+        let db = TempDb::new();
+        let conn = db.conn();
+        conn.execute("INSERT INTO characters(id,name,seed_json,age) VALUES('c1','测试角色','{}',25)", []).unwrap();
+        conn.execute(
+            "INSERT INTO world_entries(id,character_id,uid,keys_json,content,constant,disabled,position,scan_depth,insert_depth,insert_position,insert_role,created_at,updated_at) \
+             VALUES('w-role','c1','w-role','[]','深度角色标记内容',1,0,4,4,0,4,'assistant','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
+            [],
+        ).unwrap();
+        let messages = build_messages(&conn, "c1", None, "你好", &[], "chat", false, "off", Some(8000), Some(500), &[]).unwrap();
+        let deep = messages.iter().find(|m| m["content"].as_str().map(|c| c.contains("深度角色标记内容")).unwrap_or(false))
+            .expect("深度插入世界书应进入提示词");
+        assert_eq!(deep["role"], json!("assistant"), "insert_role 应映射为提示词消息角色: {deep}");
+    }
+
+    #[test]
+    fn long_personality_description_is_injected_up_to_2000_chars() {
+        let (_env_lock, mut env) = EnvGuard::lock();
+        env.set("BUDGET_L5", "4000");
+        let db = TempDb::new();
+        let conn = db.conn();
+        let long_personality = format!("{}【长性格末尾标记】", "观".repeat(1500));
+        let seed = json!({
+            "identity": "学生", "speech_style": "", "personality_description": long_personality,
+            "traits": ["安静"], "boundaries": "不说谎", "weakness": "怕黑", "anchors": []
+        });
+        conn.execute("INSERT INTO characters(id,name,seed_json,age) VALUES('c1','长性格角色',?,25)", params![seed.to_string()]).unwrap();
+        let messages = build_messages(&conn, "c1", None, "你好", &[], "chat", false, "off", Some(8000), Some(500), &[]).unwrap();
+        let system = system_content(&messages);
+        assert!(system.contains("【长性格末尾标记】"), "1500 字 personality 应完整注入，不得在 1000 字处截断");
+    }
+
+    #[test]
+    fn long_system_prompt_constant_entries_trim_by_l1_prefix() {
+        let (_env_lock, mut env) = EnvGuard::lock();
+        env.set("BUDGET_L1", "1200");
+        let db = TempDb::new();
+        let conn = db.conn();
+        conn.execute("INSERT INTO characters(id,name,seed_json,age) VALUES('c1','长系统角色','{}',25)", []).unwrap();
+        conn.execute(
+            "INSERT INTO world_entries(id,character_id,uid,keys_json,content,constant,disabled,position,scan_depth,insert_depth,insert_position,insert_role,created_at,updated_at) \
+             VALUES('sys-1','c1','sys-1','[]','【长系统开头】固定规则',1,0,90,4,0,0,'system','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
+            [],
+        ).unwrap();
+        let long_tail = format!("【长系统末尾不应发送】{}", "规".repeat(1300));
+        conn.execute(
+            "INSERT INTO world_entries(id,character_id,uid,keys_json,content,constant,disabled,position,scan_depth,insert_depth,insert_position,insert_role,created_at,updated_at) \
+             VALUES('sys-2','c1','sys-2','[]',?,1,0,91,4,0,0,'system','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
+            params![long_tail],
+        ).unwrap();
+        let messages = build_messages(&conn, "c1", None, "你好", &[], "chat", false, "off", Some(8000), Some(500), &[]).unwrap();
+        let system = system_content(&messages);
+        assert!(system.contains("长系统开头"), "L1 应保留排在前面的完整常驻条目: {system}");
+        assert!(!system.contains("长系统末尾不应发送"), "超出 L1 预算的后续常驻条目应按前缀裁剪，不发半条: {system}");
+    }
+
+    fn insert_l2_entry(conn: &Connection, id: &str, uid: &str, keys: &[&str], content: &str, position: i64, comment: &str) {
+        conn.execute(
+            "INSERT INTO world_entries(id,character_id,uid,keys_json,content,constant,disabled,position,scan_depth,comment,created_at,updated_at) VALUES(?,?,?,?,?,0,0,?,4,?,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
+            params![id, "c1", uid, serde_json::to_string(keys).unwrap(), content, position, comment],
+        ).unwrap();
+    }
+
+
+    #[test]
+    fn depth_insertion_with_dynamic_system_keeps_distance() {
+        let (_env_lock, _env) = EnvGuard::lock();
+        let db = TempDb::new();
+        let conn = db.conn();
+        conn.execute("INSERT INTO characters(id,name,seed_json,age) VALUES('c1','深度测试角色','{}',25)", []).unwrap();
+        conn.execute(
+            "INSERT INTO world_entries(id,character_id,uid,keys_json,content,constant,disabled,position,scan_depth,insert_depth,insert_position,created_at,updated_at) VALUES('deep-1','c1','deep-1','[\"深插\"]','DEEP_MARK',0,0,100,4,1,4,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
+            [],
+        ).unwrap();
+        let history = vec![("user".to_string(), "历史问".to_string()), ("assistant".to_string(), "历史答".to_string())];
+        let msgs1 = build_messages(&conn, "c1", None, "深插问题", &history, "chat", false, "off", Some(8000), Some(500), &[]).unwrap();
+        let deep1 = msgs1.iter().position(|m| m["content"].as_str().map(|c| c.contains("DEEP_MARK")).unwrap_or(false)).expect("depth=1 深插条目");
+        let user1 = msgs1.iter().rposition(|m| m["content"] == json!("深插问题")).unwrap();
+        assert_eq!(user1, deep1 + 1, "insert_depth=1 应在当前用户消息前一条");
+        let dyn1 = msgs1.iter().position(|m| m["role"].as_str() == Some("system") && m["content"].as_str().map(|c| c.contains("当前本地时间：")).unwrap_or(false)).unwrap();
+        assert!(dyn1 < deep1, "动态 system 应在深度条目之前");
+
+        conn.execute("UPDATE world_entries SET insert_depth=2 WHERE id='deep-1'", []).unwrap();
+        let msgs2 = build_messages(&conn, "c1", None, "深插问题", &history, "chat", false, "off", Some(8000), Some(500), &[]).unwrap();
+        let deep2 = msgs2.iter().position(|m| m["content"].as_str().map(|c| c.contains("DEEP_MARK")).unwrap_or(false)).expect("depth=2 深插条目");
+        let user2 = msgs2.iter().rposition(|m| m["content"] == json!("深插问题")).unwrap();
+        assert_eq!(user2 - deep2, 2, "insert_depth=2 与当前用户相隔 2 个位置，不被动态 system 额外撑大");
+        let dyn2 = msgs2.iter().position(|m| m["role"].as_str() == Some("system") && m["content"].as_str().map(|c| c.contains("当前本地时间：")).unwrap_or(false)).unwrap();
+        assert!(deep2 < dyn2 && dyn2 < user2, "depth=2 应在动态 system 之前，动态 system 在当前用户之前");
+    }
+
+    #[test]
+    fn worldbook_l2_ranks_by_relevance_and_respects_max_entries() {
+        let (_env_lock, mut env) = EnvGuard::lock();
+        env.set("WORLD_L2_MAX_ENTRIES", "5");
+        env.set("BUDGET_L2", "1000");
+        let db = TempDb::new();
+        let conn = db.conn();
+        conn.execute("INSERT INTO characters(id,name,seed_json,age) VALUES('c1','测试角色','{}',25)", []).unwrap();
+        insert_l2_entry(&conn, "e-low", "a-low", &["雨天"], "LOW_MARK", 10, "");
+        insert_l2_entry(&conn, "e-high", "z-high", &["雨天", "雨伞"], "HIGH_MARK", 20, "");
+        insert_l2_entry(&conn, "e-title", "b-title", &["雨天"], "TITLE_MARK", 15, "雨伞");
+        insert_l2_entry(&conn, "e-tie-b", "b-tie", &["雨天"], "TIE_B_MARK", 30, "");
+        insert_l2_entry(&conn, "e-tie-a", "a-tie", &["雨天"], "TIE_A_MARK", 30, "");
+
+        let build = || system_content(&build_messages(
+            &conn, "c1", None, "雨天 雨伞", &[], "chat", false, "off", Some(8000), Some(500), &[],
+        ).unwrap());
+        let full = build();
+        let pos = |text: &str, marker: &str| text.find(marker).unwrap_or_else(|| panic!("missing {marker}"));
+        assert!(pos(&full, "HIGH_MARK") < pos(&full, "TITLE_MARK"), "主关键词命中数更高者排前: {full}");
+        assert!(pos(&full, "TITLE_MARK") < pos(&full, "LOW_MARK"), "标题命中加权应高于只有主关键词命中: {full}");
+        assert!(pos(&full, "LOW_MARK") < pos(&full, "TIE_A_MARK"), "同分按原 position/uid 顺序兜底: {full}");
+        assert!(pos(&full, "TIE_A_MARK") < pos(&full, "TIE_B_MARK"), "同 position/同分按 uid 升序: {full}");
+
+        env.set("WORLD_L2_MAX_ENTRIES", "2");
+        let limited = build();
+        assert!(limited.contains("HIGH_MARK") && limited.contains("TITLE_MARK"));
+        assert!(!limited.contains("LOW_MARK") && !limited.contains("TIE_A_MARK") && !limited.contains("TIE_B_MARK"), "上限 2 时只召回前两条: {limited}");
+        env.set("WORLD_L2_MAX_ENTRIES", "0");
+        let unlimited = build();
+        assert!(unlimited.contains("LOW_MARK") && unlimited.contains("TIE_A_MARK") && unlimited.contains("TIE_B_MARK"), "0 关闭条目上限");
+    }
+
+    #[test]
+    fn prompt_prefix_cache_splits_stable_and_dynamic_blocks() {
+        let (_env_lock, _env) = EnvGuard::lock();
+        let db = TempDb::new();
+        let conn = db.conn();
+        let seed = r#"{"identity":"学生","speech_style":"轻声","traits":["温柔"],"boundaries":"不说谎","weakness":"怕黑","anchors":["不撒谎"]}"#;
+        conn.execute("INSERT INTO characters(id,name,seed_json,age,gender) VALUES('c1','缓存测试角色',?,25,'女')", params![seed]).unwrap();
+        insert_l2_entry(&conn, "e-dyn", "u-dyn", &["关键词"], "动态世界书标记", 10, "");
+        conn.execute(
+            "INSERT INTO world_entries(id,character_id,uid,keys_json,content,constant,disabled,position,scan_depth,comment,created_at,updated_at) VALUES('e-l1','c1','u-l1','[]','常驻世界书标记',1,0,100,4,'','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
+            [],
+        ).unwrap();
+        conn.execute(
+            r#"INSERT INTO memories(id,character_id,type,content,keywords,aliases,evidence,confidence,status,importance,source_turns,created_at,updated_at,perspective) VALUES('m-self','c1','self','自我记忆标记','[]','[]','',0.9,'observed',0.9,'["turn-1","turn-2"]','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z','fact')"#,
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO character_examples(id,character_id,title,content,sort_order,enabled,created_at,updated_at) VALUES('ex-time','c1','示例','示例时间标记{{time}}',1,1,'2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
+            [],
+        ).unwrap();
+        let history = vec![("user".to_string(), "历史问".to_string()), ("assistant".to_string(), "历史答".to_string())];
+        let messages = build_messages(&conn, "c1", None, "关键词 本轮问", &history, "chat", false, "off", Some(8000), Some(500), &[]).unwrap();
+        let stable = messages[0]["content"].as_str().unwrap();
+        assert_eq!(messages[0]["role"], json!("system"));
+        assert!(stable.contains("[L0 系统提示]"), "L0 应固定");
+        assert!(stable.contains("【用户身份】"), "用户身份应固定");
+        assert!(stable.contains("常驻世界书标记"), "L1 常驻世界书应固定");
+        assert!(stable.contains("自我记忆标记"), "L3 自我记忆应固定");
+        assert!(!stable.contains("动态世界书标记"), "L2 不得留在稳定 system");
+        assert!(!stable.contains(L5_CORE_HEADER), "L5 不得留在稳定 system");
+        assert!(!stable.contains("当前成长模式："), "成长轴不得留在稳定 system");
+        assert!(!stable.contains("当前本地时间："), "当前时间不得留在稳定 system");
+        assert!(!stable.contains("示例时间标记"), "含 {{{{time}}}} 的文本应移到动态 system");
+
+        let dynamic_idx = messages.iter().enumerate()
+            .find(|(_, m)| m["content"].as_str().map(|c| c.contains("动态世界书标记")).unwrap_or(false))
+            .map(|(i, _)| i).expect("动态 system 存在");
+        assert_eq!(messages[dynamic_idx]["role"], json!("system"), "动态块应是独立 system 消息");
+        let dynamic = messages[dynamic_idx]["content"].as_str().unwrap();
+        assert!(dynamic.contains(L5_CORE_HEADER));
+        assert!(dynamic.contains("当前成长模式："));
+        assert!(dynamic.contains("当前本地时间："));
+        assert!(dynamic.contains("示例时间标记"));
+        assert!(!dynamic.contains("常驻世界书标记") && !dynamic.contains("自我记忆标记"), "固定块不得混入动态 system");
+        let history_user = messages.iter().position(|m| m["content"] == json!("历史问")).unwrap();
+        let history_assistant = messages.iter().position(|m| m["content"] == json!("历史答")).unwrap();
+        let current_user = messages.iter().position(|m| m["content"] == json!("关键词 本轮问")).unwrap();
+        assert!(history_user < history_assistant && history_assistant < dynamic_idx && dynamic_idx < current_user, "动态 system 必须在历史之后、当前用户之前");
+
+        // 连续两轮：第一轮无历史，第二轮把上一轮加入历史；首条稳定 system 必须逐字节一致，便于前缀缓存复用。
+        let m1 = build_messages(&conn, "c1", None, "第一轮问题", &[], "chat", false, "off", Some(8000), Some(500), &[]).unwrap();
+        let round2_history = vec![
+            ("user".to_string(), "第一轮问题".to_string()),
+            ("assistant".to_string(), "第一轮回答".to_string()),
+        ];
+        let m2 = build_messages(&conn, "c1", None, "第二轮问题", &round2_history, "chat", false, "off", Some(8000), Some(500), &[]).unwrap();
+        assert_eq!(m1[0], m2[0], "连续两轮请求的稳定 system 前缀必须一致");
+        assert_eq!(m2[1]["content"], json!("第一轮问题"));
+        assert_eq!(m2[2]["content"], json!("第一轮回答"));
     }
 
 }

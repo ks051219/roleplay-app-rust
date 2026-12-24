@@ -14,6 +14,7 @@ mod compat;
 mod data_api;
 mod story_api;
 mod growth_api;
+mod growth_checkup;
 mod extraction;
 mod jobs_api;
 mod providers;

@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -87,17 +89,17 @@ private fun parseLifeSchedule(life: JSONObject?): List<ScheduleDraft> {
 }
 
 private fun validateLifeSchedule(items: List<ScheduleDraft>): String? {
-    if (items.size > 60) return "全周最多 60 个时段"
+    if (items.size > 60) return "一周最多 60 个时段"
     items.forEach { s ->
         val day = lifeDayLabel(s.weekday)
         val start = s.start.trim()
         val end = s.end.trim()
         if (!lifeValidHhmm(start) || !lifeValidHhmm(end)) {
-            return "${day}：时间格式应为 HH:MM（00:00–23:59）"
+            return "${day}：时间请按“09:00”这种格式填（00:00 到 23:59）"
         }
-        if (start == end) return "${day}：开始时间和结束时间不能相同"
-        if (s.activity.trim().isEmpty()) return "${day}：活动不能为空"
-        if (s.activity.trim().length > 80) return "${day}：活动不能超过 80 字"
+        if (start == end) return "${day}：开始和结束时间不能一样"
+        if (s.activity.trim().isEmpty()) return "${day}：请填写活动"
+        if (s.activity.trim().length > 80) return "${day}：活动最多 80 个字"
     }
     return null
 }
@@ -133,6 +135,10 @@ fun LifeScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     var overrideNote by remember { mutableStateOf("") }
     var todayOverride by remember { mutableStateOf<JSONObject?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var stateLoaded by remember(cid) { mutableStateOf(false) }
+    var stateLoading by remember(cid) { mutableStateOf(false) }
+    var stateLoadError by remember(cid) { mutableStateOf<String?>(null) }
+    var stateReloadSeq by remember(cid) { mutableStateOf(0) }
     val bjZone = remember { ZoneId.of("Asia/Shanghai") }
     val todayWeekday = ZonedDateTime.now(bjZone).dayOfWeek.value
     var expandedDay by remember(cid) { mutableStateOf<Int?>(todayWeekday) }
@@ -143,29 +149,49 @@ fun LifeScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     val schedule = remember(life) { parseLifeSchedule(life) }
 
     fun reload() {
+        val seq = ++stateReloadSeq
+        stateLoading = true
+        stateLoadError = null
         scope.launch {
-            when (val r = vm.api.life(cid)) {
-                is ApiResult.Success -> {
-                    val o = JSONObject(r.body); life = o
-                    val s = o.optJSONObject("current_state")
-                    if (s != null) {
-                        state = Models.characterState(s.toString())
-                        mood = state.emotion.ifBlank { s.optString("mood", "平静") }
-                        location = state.location
-                        activity = s.optString("activity").ifBlank { state.activity }
-                        energy = s.optInt("energy", 60).toString()
-                        availability = s.optString("availability", "free")
+            try {
+                when (val r = vm.api.life(cid)) {
+                    is ApiResult.Success -> {
+                        if (seq != stateReloadSeq) return@launch
+                        val o = JSONObject(r.body); life = o
+                        val s = o.optJSONObject("current_state")
+                        if (s != null) {
+                            val parsed = Models.characterState(s.toString())
+                            state = parsed
+                            stateLoaded = true
+                            stateLoadError = null
+                            mood = parsed.emotion.ifBlank { s.optString("mood", "平静") }
+                            location = parsed.location
+                            activity = s.optString("activity").ifBlank { parsed.activity }
+                            energy = s.optInt("energy", 60).toString()
+                            availability = s.optString("availability", "free")
+                        } else {
+                            stateLoaded = false
+                            stateLoadError = "未获取到当前状态，请重试加载"
+                        }
+                        val ov = o.optJSONObject("today_override")
+                        todayOverride = ov
+                        if (ov != null) {
+                            overrideActivity = ov.optString("activity")
+                            overrideAvailability = ov.optString("availability", "free")
+                            overrideAllow = ov.optBoolean("allow_proactive", true)
+                            overrideNote = ov.optString("note")
+                        }
                     }
-                    val ov = o.optJSONObject("today_override")
-                    todayOverride = ov
-                    if (ov != null) {
-                        overrideActivity = ov.optString("activity")
-                        overrideAvailability = ov.optString("availability", "free")
-                        overrideAllow = ov.optBoolean("allow_proactive", true)
-                        overrideNote = ov.optString("note")
+                    is ApiResult.Failure -> {
+                        if (seq != stateReloadSeq) return@launch
+                        stateLoaded = false
+                        val message = userErrorText(r.code, r.message)
+                        stateLoadError = message
+                        vm.show(message)
                     }
                 }
-                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+            } finally {
+                if (seq == stateReloadSeq) stateLoading = false
             }
         }
     }
@@ -205,11 +231,11 @@ fun LifeScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                         editingDay = null
                         weekDraft = emptyList()
                         scheduleError = null
-                        vm.show("${lifeDayLabel(day)} 作息已保存")
+                        vm.show("${lifeDayLabel(day)} 的作息安排已保存")
                     }
                     is ApiResult.Failure -> {
-                        scheduleError = "${r.code}: ${r.message}"
-                        vm.show("${r.code}: ${r.message}")
+                        scheduleError = "${userErrorText(r.code, r.message)}"
+                        vm.show("${userErrorText(r.code, r.message)}")
                     }
                 }
             } finally {
@@ -219,15 +245,16 @@ fun LifeScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     }
 
     fun saveState() {
-        if (busy) return
+        if (busy || !stateLoaded || stateLoading) return
         busy = true
         scope.launch {
-            val r = vm.api.setCharacterState(cid, state.currentStatus, state.lifeLine, mood, location, activity,
-                energy.toIntOrNull() ?: 60, availability)
+            // 心情/地点/活动保存不发送 current_status，避免后端把旧手动状态重新续期 8 小时。
+            val r = vm.api.setCharacterState(cid, state.manualStatus, state.lifeLine, mood, location, activity,
+                energy.toIntOrNull() ?: 60, availability, sendCurrentStatus = false)
             busy = false
             when (r) {
-                is ApiResult.Success -> { vm.show("此刻状态已保存"); reload() }
-                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                is ApiResult.Success -> { vm.show("现在的状态已保存"); reload() }
+                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
             }
         }
     }
@@ -236,8 +263,8 @@ fun LifeScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
         busy = true
         scope.launch {
             when (val r = vm.api.applyLifePreset(cid, preset)) {
-                is ApiResult.Success -> { busy = false; reload(); vm.show("作息模板已应用") }
-                is ApiResult.Failure -> { busy = false; vm.show("${r.code}: ${r.message}") }
+                is ApiResult.Success -> { busy = false; reload(); vm.show("作息安排已应用") }
+                is ApiResult.Failure -> { busy = false; vm.show("${userErrorText(r.code, r.message)}") }
             }
         }
     }
@@ -248,15 +275,32 @@ fun LifeScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
             val r = vm.api.saveLifeOverride(cid, "", overrideActivity.trim(), overrideAvailability, overrideAllow, overrideNote.trim())
             busy = false
             when (r) {
-                is ApiResult.Success -> { vm.show(if (overrideActivity.isBlank()) "已清除今日覆盖" else "今日覆盖已保存"); reload() }
-                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                is ApiResult.Success -> { vm.show(if (overrideActivity.isBlank()) "已取消今天的调整" else "今天的调整已保存"); reload() }
+                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
             }
         }
     }
 
-    PageScaffold("此刻与生活", vm, nav) { modifier ->
+    PageScaffold("此刻与近况", vm, nav) { modifier ->
         Column(modifier.fillMaxSize().background(Wx.Bg).verticalScroll(rememberScrollState()).padding(12.dp)) {
-            Text("此刻状态", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
+            Text("现在的状态", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
+            if (stateLoading && !stateLoaded) {
+                Text("正在加载现在的状态…", fontSize = 11.sp, color = Wx.Sub,
+                    modifier = Modifier.padding(top = 6.dp))
+            }
+            stateLoadError?.let { message ->
+                Column(
+                    Modifier.fillMaxWidth().padding(top = 6.dp)
+                        .background(Color.White, RoundedCornerShape(12.dp)).padding(12.dp),
+                ) {
+                    Text(message, fontSize = 12.sp, color = Wx.Danger, lineHeight = 18.sp)
+                    TextButton(
+                        enabled = !stateLoading,
+                        contentPadding = PaddingValues(0.dp),
+                        onClick = { reload() },
+                    ) { Text(if (stateLoading) "正在重试…" else "重试加载", fontSize = 12.sp, color = Wx.Blue) }
+                }
+            }
             Column(Modifier.fillMaxWidth().padding(top = 6.dp).background(Color.White, RoundedCornerShape(14.dp)).padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("这是她现在的状态，回复时会自然带入；不用每轮都提。", fontSize = 10.5.sp, color = Wx.Sub)
@@ -264,9 +308,9 @@ fun LifeScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     WxTextField(mood, { mood = it }, label = { Text("心情", fontSize = 11.sp) }, singleLine = true, modifier = Modifier.weight(1f))
                     WxTextField(location, { location = it }, label = { Text("地点", fontSize = 11.sp) }, singleLine = true, modifier = Modifier.weight(1f))
                 }
-                WxTextField(activity, { activity = it }, label = { Text("正在做什么（留空跟随作息）", fontSize = 11.sp) }, singleLine = true)
-                WxTextField(energy, { energy = it.filter(Char::isDigit).take(3) }, label = { Text("精力 0-100", fontSize = 11.sp) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                Text("是否方便聊天", fontSize = 10.5.sp, color = Wx.Sub)
+                WxTextField(activity, { activity = it }, label = { Text("正在做什么（不填就按作息）", fontSize = 11.sp) }, singleLine = true)
+                WxTextField(energy, { energy = it.filter(Char::isDigit).take(3) }, label = { Text("精力（0–100）", fontSize = 11.sp) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Text("现在方便聊天吗", fontSize = 10.5.sp, color = Wx.Sub)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("free" to "空闲", "busy" to "忙碌", "sleeping" to "睡觉").forEach { (v, l) ->
                         Surface(
@@ -280,13 +324,13 @@ fun LifeScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                         }
                     }
                 }
-                Button(enabled = !busy, onClick = { saveState() }, modifier = Modifier.fillMaxWidth().height(40.dp), shape = RoundedCornerShape(10.dp), colors = ButtonDefaults.buttonColors(containerColor = Wx.Green)) {
-                    Text("保存此刻状态", fontSize = 13.sp)
+                Button(enabled = stateLoaded && !busy && !stateLoading, onClick = { saveState() }, modifier = Modifier.fillMaxWidth().height(40.dp), shape = RoundedCornerShape(10.dp), colors = ButtonDefaults.buttonColors(containerColor = Wx.Green)) {
+                    Text("保存现在的状态", fontSize = 13.sp)
                 }
             }
 
             Spacer(Modifier.height(12.dp))
-            Text("作息模板", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
+            Text("作息安排", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
             Column(Modifier.fillMaxWidth().padding(top = 6.dp).background(Color.White, RoundedCornerShape(14.dp)).padding(12.dp)) {
                 Text("按星期安排她什么时候睡觉、上班、空闲。没有设置时使用默认时间段。", fontSize = 10.5.sp, color = Wx.Sub)
                 Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -296,10 +340,10 @@ fun LifeScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                         }
                     }
                 }
-                TextButton(onClick = { applyPreset("none") }, enabled = !busy, contentPadding = PaddingValues(2.dp)) { Text("清空自定义作息（回到默认）", fontSize = 11.sp, color = Wx.Sub) }
+                TextButton(onClick = { applyPreset("none") }, enabled = !busy, contentPadding = PaddingValues(2.dp)) { Text("清空自定义作息安排（回到默认）", fontSize = 11.sp, color = Wx.Sub) }
                 val todaySlots = schedule.filter { it.weekday == todayWeekday }
                     .sortedBy { lifeMinutes(it.start) ?: 0 }
-                Text("今日摘要 · ${lifeDayLabel(todayWeekday)}（北京时间）", fontSize = 12.sp,
+                Text("今天的安排 · ${lifeDayLabel(todayWeekday)}（北京时间）", fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold, color = Wx.Text, modifier = Modifier.padding(top = 8.dp))
                 Column(Modifier.fillMaxWidth().padding(top = 4.dp).background(Wx.Soft, RoundedCornerShape(10.dp)).padding(10.dp)) {
                     if (todaySlots.isEmpty()) {
@@ -382,11 +426,11 @@ fun LifeScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
             }
 
             Spacer(Modifier.height(12.dp))
-            Text("今日临时覆盖", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
+            Text("今天的临时调整", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
             Column(Modifier.fillMaxWidth().padding(top = 6.dp).background(Color.White, RoundedCornerShape(14.dp)).padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("今天临时生病、加班、休息时用；只影响今天。", fontSize = 10.5.sp, color = Wx.Sub)
-                WxTextField(overrideActivity, { overrideActivity = it }, label = { Text("今天的活动（留空清除覆盖）", fontSize = 11.sp) }, singleLine = true)
+                Text("今天临时生病、加班或休息时用；只影响今天。", fontSize = 10.5.sp, color = Wx.Sub)
+                WxTextField(overrideActivity, { overrideActivity = it }, label = { Text("今天的活动（留空取消调整）", fontSize = 11.sp) }, singleLine = true)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("free" to "空闲", "busy" to "忙碌", "sleeping" to "睡觉").forEach { (v, l) ->
                         Surface(
@@ -400,12 +444,12 @@ fun LifeScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("允许主动消息", fontSize = 12.sp, color = Wx.Text, modifier = Modifier.weight(1f))
+                    Text("可以主动发消息", fontSize = 12.sp, color = Wx.Text, modifier = Modifier.weight(1f))
                     Switch(checked = overrideAllow, onCheckedChange = { overrideAllow = it })
                 }
                 WxTextField(overrideNote, { overrideNote = it }, label = { Text("备注（可选）", fontSize = 11.sp) }, singleLine = true)
                 Button(enabled = !busy, onClick = { saveOverride() }, modifier = Modifier.fillMaxWidth().height(40.dp), shape = RoundedCornerShape(10.dp), colors = ButtonDefaults.buttonColors(containerColor = Wx.Green)) {
-                    Text(if (overrideActivity.isBlank()) "清除覆盖" else "保存今日覆盖", fontSize = 13.sp)
+                    Text(if (overrideActivity.isBlank()) "取消今天的调整" else "保存今天的调整", fontSize = 13.sp)
                 }
             }
             Spacer(Modifier.height(20.dp))
@@ -417,10 +461,10 @@ fun LifeScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
         val daySlots = weekDraft.withIndex().filter { it.value.weekday == editing }
         WxAlertDialog(
             onDismissRequest = { closeScheduleEditor() },
-            title = { Text("${lifeDayLabel(editing)} 作息") },
+            title = { Text("${lifeDayLabel(editing)} 的作息安排") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("按北京时间；结束时间早于开始时间表示跨到次日。每天可添加多个时段，全周最多 60 段。",
+                    Text("按北京时间；结束时间早于开始时间表示跨到次日。每天可添加多个时段，一周最多 60 段。",
                         fontSize = 11.sp, color = Wx.Sub, lineHeight = 16.sp)
                     if (daySlots.isEmpty()) {
                         Text("这一天还没有时段，点下方「添加时段」。", fontSize = 11.sp, color = Wx.Sub)
@@ -444,7 +488,7 @@ fun LifeScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     OutlinedButton(
                         onClick = {
                             if (weekDraft.size >= 60) {
-                                scheduleError = "全周最多 60 个时段"
+                                scheduleError = "一周最多 60 个时段"
                             } else {
                                 weekDraft = weekDraft + ScheduleDraft(
                                     weekday = editing,
@@ -550,7 +594,7 @@ private fun ScheduleSlotEditor(
             }
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("允许主动消息", fontSize = 11.5.sp, color = Wx.Text, modifier = Modifier.weight(1f))
+            Text("可以主动发消息", fontSize = 11.5.sp, color = Wx.Text, modifier = Modifier.weight(1f))
             Switch(
                 checked = slot.allowProactive,
                 enabled = enabled,

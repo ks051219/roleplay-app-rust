@@ -22,8 +22,9 @@ internal data class ChatStateItem(
  */
 internal object ChatStateDisplay {
     const val EMPTY_VALUE = "暂无"
+    const val SYNCING_VALUE = "同步中…"
     const val EMPTY_ITEM = "（空）"
-    const val EMPTY_DIALOG = "暂无状态变量"
+    const val EMPTY_DIALOG = "暂无当前状态项目"
 
     /** 单个值的展示文本；空值返回空串。列表用「、」连接并过滤空项，空列表视为空。 */
     fun valueText(value: ChatStateValue): String = when (value) {
@@ -56,20 +57,30 @@ internal object ChatStateDisplay {
      * 优先 current_status 的非空值；否则取 current_location，非空的 current_activity（或 activity）用「 · 」连在后面；
      * 都为空的显示「暂无」。
      */
-    fun currentStatusText(items: List<ChatStateItem>): String {
+    fun currentStatusText(items: List<ChatStateItem>, loading: Boolean = false): String {
         val status = firstNonEmpty(items, listOf("current_status"))
         if (status.isNotEmpty()) return status
         val location = firstNonEmpty(items, listOf("current_location"))
         val activity = firstNonEmpty(items, listOf("current_activity", "activity"))
-        return listOf(location, activity)
+        val value = listOf(location, activity)
             .filter { it.isNotEmpty() }
             .joinToString(" · ")
-            .ifEmpty { EMPTY_VALUE }
+        return when {
+            value.isNotEmpty() -> value
+            loading -> SYNCING_VALUE
+            else -> EMPTY_VALUE
+        }
     }
 
-    /** 顶部右栏「心情」的值：取 mood，非空才显示，否则「暂无」。 */
-    fun moodText(items: List<ChatStateItem>): String =
-        firstNonEmpty(items, listOf("mood")).ifEmpty { EMPTY_VALUE }
+    /** 顶部右栏「心情」的值：取 mood，非空才显示；请求中无值时显示「同步中…」，否则「暂无」。 */
+    fun moodText(items: List<ChatStateItem>, loading: Boolean = false): String {
+        val mood = firstNonEmpty(items, listOf("mood"))
+        return when {
+            mood.isNotEmpty() -> mood
+            loading -> SYNCING_VALUE
+            else -> EMPTY_VALUE
+        }
+    }
 
     /** 完整查看弹窗文本：输出全部 items，空值标「（空）」，label 缺失回退 name；无 items 显示「暂无状态变量」。 */
     fun fullText(items: List<ChatStateItem>): String {

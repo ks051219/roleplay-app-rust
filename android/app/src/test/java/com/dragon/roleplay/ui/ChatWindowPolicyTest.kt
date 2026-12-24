@@ -105,12 +105,12 @@ class ChatWindowPolicyTest {
     @Test
     fun locateFailureHint_otherErrorsReportLoadFailureNotDeletion() {
         val network = ChatWindowPolicy.locateFailureHint("network_error", "连接超时")
-        assertEquals("加载历史失败：network_error: 连接超时", network)
+        assertEquals("加载历史记录失败：服务器迟迟没有回应，请稍后再试。", network)
         assertFalse(network.contains("找不到"))
         assertFalse(network.contains("删除"))
 
         val server = ChatWindowPolicy.locateFailureHint("http_500", "internal error")
-        assertEquals("加载历史失败：http_500: internal error", server)
+        assertEquals("加载历史记录失败：应用内部出错了，请重试；如果一直出现，请到「设置 → 诊断日志」导出日志给开发者。", server)
         assertFalse(server.contains("找不到"))
     }
 }

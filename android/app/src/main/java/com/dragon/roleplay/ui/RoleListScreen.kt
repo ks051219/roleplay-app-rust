@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -56,7 +58,7 @@ fun RoleListScreen(vm: AppViewModel, nav: NavHostController) {
                     }
                 }
             }
-            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
         }
     }
 
@@ -71,7 +73,7 @@ fun RoleListScreen(vm: AppViewModel, nav: NavHostController) {
                 val obj = runCatching { JSONObject(created.body) }.getOrNull()
                 val sid = obj?.optString("id").orEmpty()
                 if (sid.isBlank()) {
-                    vm.show("进入小剧场失败：未返回小剧场场次")
+                    vm.show("进入小剧场失败：没有拿到这次的内容，请再试一次")
                     return false
                 }
                 val adjusted = obj?.optBoolean("style_adjusted", false) == true
@@ -79,12 +81,12 @@ fun RoleListScreen(vm: AppViewModel, nav: NavHostController) {
                 vm.selectCharacter(c.id)
                 nav.navigate(Routes.stageChat(c.id, sid)) { launchSingleTop = true }
                 if (adjusted || adjustedMsg.isNotEmpty()) {
-                    vm.show(adjustedMsg.ifBlank { "小剧场风格已根据当前设置自动调整。" })
+                    vm.show(adjustedMsg.ifBlank { "小剧场风格已按当前设置调整。" })
                 }
                 return true
             }
             is ApiResult.Failure -> {
-                vm.show("进入小剧场失败：${created.message.ifBlank { created.code }}")
+                vm.show("进入小剧场失败：${userErrorText(created.code, created.message)}")
                 return false
             }
         }
@@ -94,7 +96,7 @@ fun RoleListScreen(vm: AppViewModel, nav: NavHostController) {
         if (stageTarget != null) return
         pickerFor = null
         stageTarget = c
-        stageStatus = "正在检查小剧场…"
+        stageStatus = "正在查看小剧场…"
         scope.launch {
             try {
                 // 1) 有进行中的舞台就直接恢复
@@ -108,12 +110,12 @@ fun RoleListScreen(vm: AppViewModel, nav: NavHostController) {
                         }
                     }
                     is ApiResult.Failure -> {
-                        vm.show("进入小剧场失败：${list.message.ifBlank { list.code }}")
+                        vm.show("进入小剧场失败：${userErrorText(list.code, list.message)}")
                         return@launch
                     }
                 }
                 // 2) 没有进行中的舞台：读取开场白库（即使 0 条也弹选择器：自己写一个 / 让 AI 现编）
-                stageStatus = "正在读取开场白…"
+                stageStatus = "正在读取小剧场开场白…"
                 when (val r = vm.api.openings(c.id)) {
                     is ApiResult.Success -> {
                         stageTarget = null
@@ -121,7 +123,7 @@ fun RoleListScreen(vm: AppViewModel, nav: NavHostController) {
                         return@launch
                     }
                     is ApiResult.Failure -> {
-                        vm.show("读取开场白失败：${r.message.ifBlank { r.code }}")
+                        vm.show("小剧场开场白读取失败：${userErrorText(r.code, r.message)}")
                         return@launch
                     }
                 }
@@ -134,7 +136,7 @@ fun RoleListScreen(vm: AppViewModel, nav: NavHostController) {
     fun enterStageWithOpening(c: Character, openingId: String?, openingContent: String? = null) {
         if (stageTarget != null) return
         stageTarget = c
-        stageStatus = if (openingId == null && openingContent == null) "正在生成开场白…" else "正在进入小剧场…"
+        stageStatus = if (openingId == null && openingContent == null) "正在生成小剧场开场白…" else "正在进入小剧场…"
         scope.launch {
             try {
                 if (!createStageNow(c, openingId, openingContent)) return@launch
@@ -170,7 +172,7 @@ fun RoleListScreen(vm: AppViewModel, nav: NavHostController) {
                             Text(c.name, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
                             val g = vm.growthCache[c.id]
                             Text(when {
-                                g == null -> "感情·…"; g.nsfwActive -> StageLabels.header(g.relationStage, g.trainingStage, true, vm.adultTrainingLabel); else -> "感情·${StageLabels.relation(g.relationStage)}"
+                                g == null -> "关系·…"; g.nsfwActive -> StageLabels.header(g.relationStage, g.trainingStage, true, vm.adultTrainingLabel); else -> "关系·${StageLabels.relation(g.relationStage)}"
                             }, fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(top = 3.dp))
                             if (g?.seed?.initialAttitude?.isNotBlank() == true) Text(g.seed.initialAttitude, fontSize = 12.sp, color = Wx.Sub, maxLines = 1, modifier = Modifier.padding(top = 3.dp))
                         }
@@ -212,20 +214,20 @@ fun RoleListScreen(vm: AppViewModel, nav: NavHostController) {
         WxAlertDialog(
             onDismissRequest = { pickerFor = null },
             containerColor = Color.White,
-            title = { Text("选择对话模式") },
+            title = { Text("选择聊天方式") },
             text = {
                 Column(Modifier.fillMaxWidth()) {
                     Text("「${target.name}」", fontSize = 13.sp, color = Wx.Sub, modifier = Modifier.padding(bottom = 8.dp))
-                    ModeOption("聊天模式", "进入普通气泡聊天，不自动创建小剧场") {
+                    ModeOption("普通聊天", "进入普通聊天，不会自动开小剧场") {
                         pickerFor = null
                         openChat(target)
                     }
                     Spacer(Modifier.height(8.dp))
-                    ModeOption("小剧场模式", "有进行中的小剧场就恢复，没有就新建并生成开场白") {
+                    ModeOption("小剧场（临时剧情）", "有没结束的小剧场就继续，没有就新建一场并生成小剧场开场白") {
                         enterStage(target)
                     }
                     Spacer(Modifier.height(8.dp))
-                    ModeOption("开场白库", "管理进入小剧场时可选的几段开场白（标题 + 正文）") {
+                    ModeOption("小剧场开场白库", "管理进入小剧场时可选的几段小剧场开场白（标题 + 正文）") {
                         pickerFor = null
                         nav.navigate(Routes.openings(target.id)) { launchSingleTop = true }
                     }
@@ -235,7 +237,7 @@ fun RoleListScreen(vm: AppViewModel, nav: NavHostController) {
                         nav.navigate(Routes.examples(target.id)) { launchSingleTop = true }
                     }
                     Spacer(Modifier.height(8.dp))
-                    ModeOption("更换头像", "从相册选一张图，只存本机") {
+                    ModeOption("更换头像", "从相册选一张图，只保存在手机上") {
                         pickerFor = null
                         avatarForId = target.id
                     }

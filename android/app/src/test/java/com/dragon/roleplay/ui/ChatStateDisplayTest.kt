@@ -106,6 +106,21 @@ class ChatStateDisplayTest {
     }
 
     @Test
+    fun loading_showsSyncingInsteadOfEmptyOnlyWhenNoValueAvailable() {
+        assertEquals("同步中…", ChatStateDisplay.currentStatusText(emptyList(), loading = true))
+        assertEquals("同步中…", ChatStateDisplay.moodText(emptyList(), loading = true))
+        assertEquals("暂无", ChatStateDisplay.currentStatusText(emptyList(), loading = false))
+        assertEquals("暂无", ChatStateDisplay.moodText(emptyList(), loading = false))
+
+        val items = listOf(
+            text("current_status", "当前状态", "在看书"),
+            text("mood", "情绪", "平静"),
+        )
+        assertEquals("在看书", ChatStateDisplay.currentStatusText(items, loading = true))
+        assertEquals("平静", ChatStateDisplay.moodText(items, loading = true))
+    }
+
+    @Test
     fun fullText_includesEveryItemAndMarksEmptyValues() {
         val items = listOf(
             text("current_location", "当前地点", "酒店房间"),
@@ -135,7 +150,7 @@ class ChatStateDisplayTest {
 
     @Test
     fun fullText_emptyItemsShowsNoStateVariables() {
-        assertEquals("暂无状态变量", ChatStateDisplay.fullText(emptyList()))
+        assertEquals("暂无当前状态项目", ChatStateDisplay.fullText(emptyList()))
     }
 
     @Test

@@ -51,6 +51,9 @@ class MainActivity : FragmentActivity() {
         // 已保存外部服务器地址时保留其配置与 token，不做覆盖或切换。
         if (savedBaseUrl == null || TokenStore.isLoopbackBaseUrl(savedBaseUrl)) {
             startEmbeddedServer(savedToken)
+        } else {
+            // 外部服务器直接走原有流程，不进入本机服务启动等待页。
+            vm.setLocalServerStarting(false)
         }
         consumeOpenIntent(intent)
         setContent { AppNav(vm) }
@@ -58,38 +61,47 @@ class MainActivity : FragmentActivity() {
 
     /** 启动内嵌服务并完成自动登录；失败时清理启动缓存，并在界面提示，可重试。 */
     private fun startEmbeddedServer(expectedToken: String?) {
+        // 在启动线程前进入等待态，避免 AppNav/列表页用旧端口抢跑请求；重试也会重新置 true。
+        vm.setLocalServerStarting(true)
         Thread {
             var failed = true
+            var info: com.dragon.roleplay.core.LocalServer.Info? = null
             try {
-                val info = com.dragon.roleplay.core.LocalServer.ensureStarted(applicationContext)
-                if (info != null && com.dragon.roleplay.core.LocalServer.waitHealthy(info.baseUrl)) {
-                    val token = com.dragon.roleplay.core.LocalServer.login(info.baseUrl, info.password)
+                val started = com.dragon.roleplay.core.LocalServer.ensureStarted(applicationContext)
+                info = started
+                if (started != null && com.dragon.roleplay.core.LocalServer.waitHealthy(started.baseUrl)) {
+                    val token = com.dragon.roleplay.core.LocalServer.login(started.baseUrl, started.password)
                     if (!token.isNullOrBlank()) {
                         failed = false
                         runOnUiThread {
                             // Activity 已销毁/正在结束（旋转、多窗口或系统重建）时跳过旧实例回调；
                             // 新实例会用自己的后台线程完成登录并更新 store。
                             if (isDestroyed || isFinishing) return@runOnUiThread
-                            // 等待内嵌启动期间用户可能已手动登录外部服务器或登出：地址不再是本机/token 已变化则放弃本次自动登录。
-                            val tokenStore = TokenStore(applicationContext)
-                            val currentBase = tokenStore.savedBaseUrl
-                            val currentToken = tokenStore.token
-                            val stillLocal = currentBase == null || TokenStore.isLoopbackBaseUrl(currentBase)
-                            val sameToken = currentToken == expectedToken
-                            if (stillLocal && sameToken) {
-                                vm.onLogin(token, info.baseUrl)
-                                ProactivePolling.ensureChannel(applicationContext)
-                                ProactivePolling.schedule(applicationContext)
+                            try {
+                                // 等待内嵌启动期间用户可能已手动登录外部服务器或登出：地址不再是本机/token 已变化则放弃本次自动登录。
+                                val tokenStore = TokenStore(applicationContext)
+                                val currentBase = tokenStore.savedBaseUrl
+                                val currentToken = tokenStore.token
+                                val stillLocal = currentBase == null || TokenStore.isLoopbackBaseUrl(currentBase)
+                                val sameToken = currentToken == expectedToken
+                                if (stillLocal && sameToken) {
+                                    // 先更新 token/baseUrl，再关闭等待态，避免闪一下登录页或旧端口请求。
+                                    vm.onLogin(token, started.baseUrl)
+                                    ProactivePolling.ensureChannel(applicationContext)
+                                    ProactivePolling.schedule(applicationContext)
+                                }
+                            } finally {
+                                vm.setLocalServerStarting(false)
                             }
                         }
                     }
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 RoleplayLog.log(applicationContext, "LOCAL", "内嵌服务启动失败", e)
             }
             if (failed) {
-                // 清除启动缓存，允许下一次 ensureStarted 重新启动服务（Rust 侧启动失败时已复位启动标志）。
-                com.dragon.roleplay.core.LocalServer.reset()
+                // 仅清本次尝试写入的缓存，避免旧 Activity 的失败回调清掉新 Activity 已建立的缓存。
+                runCatching { com.dragon.roleplay.core.LocalServer.resetIfCurrent(info) }
                 showEmbeddedStartFailed()
             }
         }.start()
@@ -97,11 +109,14 @@ class MainActivity : FragmentActivity() {
 
     private fun showEmbeddedStartFailed() {
         runOnUiThread {
-            if (isDestroyed || isFinishing || failedDialogShowing) return@runOnUiThread
+            if (isDestroyed || isFinishing) return@runOnUiThread
+            // 失败弹窗显示期间保持 localServerStarting=true，防止 AppNav 挂载数据页用旧 token 请求旧端口。
+            if (failedDialogShowing) return@runOnUiThread
             failedDialogShowing = true
             android.app.AlertDialog.Builder(this)
-                .setTitle("本机服务启动失败")
-                .setMessage("应用内置服务未能就绪，暂时无法开始对话。可以点「重试」，或完全退出应用后重新打开。")
+                .setTitle("应用没有启动成功")
+                .setMessage("应用还没准备好，暂时不能聊天。请点「重试」；如果还是不行，完全关闭应用后再打开。")
+                .setCancelable(false)
                 .setPositiveButton("重试") { _, _ ->
                     failedDialogShowing = false
                     val tokenStore = TokenStore(applicationContext)
@@ -109,12 +124,24 @@ class MainActivity : FragmentActivity() {
                     // 仅当前地址仍是本机（或从未保存地址）时重试内嵌服务；已切到外部服务器则不干预。
                     if (base == null || TokenStore.isLoopbackBaseUrl(base)) {
                         startEmbeddedServer(tokenStore.token)
+                    } else {
+                        vm.setLocalServerStarting(false)
                     }
                 }
-                .setNegativeButton("取消") { _, _ -> failedDialogShowing = false }
+                .setNegativeButton("取消") { _, _ ->
+                    leaveFailedLocalStartup()
+                }
                 .setOnDismissListener { failedDialogShowing = false }
                 .show()
         }
+    }
+
+    /** 取消失败启动：先清本机陈旧登录态，再关闭等待页，让 AppNav 挂载登录页。 */
+    private fun leaveFailedLocalStartup() {
+        failedDialogShowing = false
+        TokenStore(applicationContext).clearToken()
+        vm.logout()
+        vm.setLocalServerStarting(false)
     }
 
     override fun onNewIntent(intent: Intent) {

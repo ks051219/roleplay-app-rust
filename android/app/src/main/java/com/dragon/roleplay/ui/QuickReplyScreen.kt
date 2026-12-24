@@ -19,8 +19,8 @@ import com.dragon.roleplay.data.QuickReply
 import java.util.UUID
 
 private fun autoTriggerLabel(value: String): String = when (value) {
-    QuickReply.AUTO_OPENING -> "自动·开场一次"
-    QuickReply.AUTO_EVERY_TURN -> "自动·每轮"
+    QuickReply.AUTO_OPENING -> "自动：开场一次"
+    QuickReply.AUTO_EVERY_TURN -> "自动：每轮"
     else -> ""
 }
 
@@ -51,9 +51,9 @@ fun QuickReplyScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
         }) { Text("＋ 新建", color = Wx.Green) }
     }) { padding ->
         Column(padding.fillMaxSize().padding(12.dp)) {
-            Text("点按直接发送 · 长按填入输入框 · 只存在本机，按角色分开",
+            Text("点一下直接发送，长按填入输入框；只保存在这台手机上，按角色分开",
                 fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(bottom = 4.dp))
-            Text("设为「开场一次 / 每轮」的快捷回复会在小剧场里自动作为幕后指令带给 AI，不显示为聊天消息；点按发送 / 长按填入仍按原文当消息发。",
+            Text("设为“自动”的快捷回复会在小剧场里悄悄交给 AI，不显示为聊天消息；点一下发送、长按填入仍会按原文发消息。",
                 fontSize = 10.5.sp, color = Wx.Sub, lineHeight = 15.sp, modifier = Modifier.padding(bottom = 8.dp))
             if (items.isEmpty()) {
                 Text("还没有快捷回复，点右上角「＋ 新建」", fontSize = 13.sp, color = Wx.Sub,
@@ -118,7 +118,7 @@ fun QuickReplyScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     Spacer(Modifier.height(6.dp))
                     WxTextField(
                         value = editContent, onValueChange = { editContent = it },
-                        label = { Text("正文（点按直接发送）", fontSize = 12.sp) },
+                        label = { Text("正文（点一下直接发送）", fontSize = 12.sp) },
                         minLines = 3, maxLines = 8, modifier = Modifier.fillMaxWidth(),
                     )
                     Spacer(Modifier.height(8.dp))
@@ -136,7 +136,7 @@ fun QuickReplyScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                             Text(label, fontSize = 12.5.sp, color = Wx.Text)
                         }
                     }
-                    Text("自动执行的内容是幕后指令，不显示为聊天消息、不进聊天记录；点按发送 / 长按填入仍按原文发消息。",
+                    Text("自动执行的内容是给 AI 的悄悄话，不显示为聊天消息，也不进聊天记录；点一下发送、长按填入仍会按原文发消息。",
                         fontSize = 10.5.sp, color = Wx.Sub, lineHeight = 15.sp)
                 }
             },

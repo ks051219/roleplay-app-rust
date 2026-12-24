@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -41,7 +43,7 @@ fun LoginScreen(vm: AppViewModel, nav: NavHostController) {
     }
 
     fun enter(token: String) {
-        if (token.isBlank()) { vm.show("token 不能为空"); return }
+        if (token.isBlank()) { vm.show("请先填写登录凭据（token）"); return }
         vm.onLogin(token.trim(), baseUrl)
         ProactivePolling.schedule(ctx)
         nav.navigate(Routes.CHARACTERS) { popUpTo(Routes.LOGIN) { inclusive = true } }
@@ -59,7 +61,7 @@ fun LoginScreen(vm: AppViewModel, nav: NavHostController) {
         )
         Text("面具 · 对话", style = MaterialTheme.typography.headlineSmall)
         WxTextField(value = baseUrl, onValueChange = { baseUrl = it },
-            label = { Text("服务器地址") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+            label = { Text("服务器地址（提供者给你的网址）") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
         WxTextField(value = username, onValueChange = { username = it },
             label = { Text("用户名") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
         WxTextField(value = password, onValueChange = { password = it },
@@ -78,24 +80,24 @@ fun LoginScreen(vm: AppViewModel, nav: NavHostController) {
                     when (result) {
                         is com.dragon.roleplay.core.ApiResult.Success -> {
                             val token = Models.message(result.body, "token")
-                            if (token.isBlank()) vm.show("服务端未返回 token")
+                            if (token.isBlank()) vm.show("服务器没有返回登录凭据，请检查账号和密码，或稍后再试")
                             else enter(token)
                         }
                         is com.dragon.roleplay.core.ApiResult.Failure ->
-                            vm.show("${result.code}: ${result.message}")
+                            vm.show("${userErrorText(result.code, result.message)}")
                     }
                 }
             },
         ) { Text(if (busy) "登录中…" else "登录") }
 
         HorizontalDivider()
-        Text("或直接使用已有 token", style = MaterialTheme.typography.labelMedium)
+        Text("或使用已有的登录凭据（token）", style = MaterialTheme.typography.labelMedium)
         WxTextField(value = directToken, onValueChange = { directToken = it },
-            label = { Text("token") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+            label = { Text("登录凭据") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
         Button(modifier = Modifier.fillMaxWidth(), onClick = { enter(directToken) }) {
-            Text("用 token 进入")
+            Text("用登录凭据进入")
         }
-        Text("只保存服务器地址与登录 token；不保存任何上游模型密钥。",
+        Text("手机上只保存服务器地址和登录凭据，不保存 AI 服务的 API Key。",
             style = MaterialTheme.typography.bodySmall)
     }
 }

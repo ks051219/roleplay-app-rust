@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -28,8 +30,20 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
-private val MemoryTypes = mapOf("self" to "自我", "cognition" to "认知", "experience" to "经历", "resonance" to "共鸣")
-private val Perspectives = mapOf("fact" to "事实", "belief" to "角色以为", "hearsay" to "听说")
+private val MemoryTypes = mapOf(
+    "self" to "对自己的认识", "cognition" to "她的看法",
+    "experience" to "一起经历过的事", "resonance" to "说到她心里的话",
+)
+private val Perspectives = mapOf("fact" to "确认发生过", "belief" to "她以为", "hearsay" to "听别人说的")
+
+private fun memoryStrengthLabel(raw: String): String = when (raw) {
+    "强" -> "深"
+    "中" -> "中"
+    "弱" -> "浅"
+    "已淡忘" -> "慢慢淡忘"
+    "已遗忘" -> "已搁置"
+    else -> raw
+}
 
 /** 提醒内容与服务端 chars().count() 对齐：按 Unicode 码点计数（不会把 emoji 代理对算成 2 个字）。 */
 internal fun reminderCodePointCount(text: String): Int = text.codePointCount(0, text.length)
@@ -67,7 +81,7 @@ fun MemoryScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     suspend fun reload() {
         when (val r = vm.api.memories(cid, q = query.takeIf { it.isNotBlank() })) {
             is ApiResult.Success -> { items.clear(); items.addAll(Models.memories(r.body)) }
-            is ApiResult.Failure -> vm.show("加载记忆失败：${r.message.ifBlank { r.code }}")
+            is ApiResult.Failure -> vm.show("加载记忆失败：${userErrorText(r.code, r.message)}")
         }
     }
     LaunchedEffect(cid) { reload() }
@@ -81,10 +95,10 @@ fun MemoryScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 scope.launch {
                     when (val r = vm.api.memoryReview(cid)) {
                         is ApiResult.Success -> review = Models.memoryReview(r.body)
-                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                        is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                     }
                 }
-            }) { Text("整理", fontSize = 11.sp, color = Wx.Green) }
+            }) { Text("整理记忆", fontSize = 11.sp, color = Wx.Green) }
             Text("共 ${items.size} 条", fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.padding(end = 12.dp))
         }
         WxTextField(
@@ -95,8 +109,10 @@ fun MemoryScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
             trailingIcon = { TextButton(onClick = { scope.launch { reload() } }) { Text("搜索", color = Wx.Green, fontSize = 12.sp) } },
         )
         Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp).horizontalScroll(rememberScrollState())) {
-            listOf("全部", "强", "中", "弱", "已淡忘", "已遗忘", "提醒").forEach { label ->
-                val value = if (label == "全部") null else label
+            listOf(
+                "全部" to (null as String?), "深" to "强", "中" to "中", "浅" to "弱",
+                "慢慢淡忘" to "已淡忘", "已搁置" to "已遗忘", "要记住的事" to "提醒",
+            ).forEach { (label, value) ->
                 Surface(shape = RoundedCornerShape(14.dp),
                     color = if (word == value) Wx.GreenSoft else Color.White,
                     modifier = Modifier.padding(end = 6.dp).clickable { word = value }) {
@@ -112,7 +128,7 @@ fun MemoryScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 shape = RoundedCornerShape(8.dp),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                 modifier = Modifier.height(34.dp),
-            ) { Text("＋ 提醒她一件事", fontSize = 11.5.sp, color = Wx.Green) }
+            ) { Text("＋ 让她记住一件事", fontSize = 11.5.sp, color = Wx.Green) }
         }
         val shown = items.filter { m ->
             when (word) {
@@ -137,15 +153,15 @@ fun MemoryScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                         Row(Modifier.padding(top = 7.dp).horizontalScroll(rememberScrollState()),
                             verticalAlignment = Alignment.CenterVertically) {
                             MemoryTag(MemoryTypes[m.type] ?: m.type, Wx.ChipBg, Wx.Text)
-                            if (m.kind == "reminder") MemoryTag("提醒", Color(0xFFE8F3FF), Wx.Blue)
-                            if (forgotten) MemoryTag("已遗忘", Color(0xFFFFE8E8), Wx.Danger)
-                            val sw = when {
+                            if (m.kind == "reminder") MemoryTag("要记住的事", Color(0xFFE8F3FF), Wx.Blue)
+                            if (forgotten) MemoryTag("已搁置", Color(0xFFFFE8E8), Wx.Danger)
+                            val swRaw = when {
                                 forgotten -> "已遗忘"
                                 m.strengthWord.isBlank() -> if (m.archived) "已淡忘" else "强"
                                 else -> m.strengthWord
                             }
-                            MemoryTag("强度：$sw", if (sw == "强") Wx.GreenSoft else Wx.ChipBg,
-                                if (sw == "强") Wx.GreenDark else Wx.Sub)
+                            MemoryTag("印象深浅：${memoryStrengthLabel(swRaw)}", if (swRaw == "强") Wx.GreenSoft else Wx.ChipBg,
+                                if (swRaw == "强") Wx.GreenDark else Wx.Sub)
                             MemoryTag(Perspectives[m.perspective] ?: m.perspective,
                                 if (m.perspective == "belief") Color(0xFFF1EDFF) else Wx.ChipBg, Wx.Sub)
                             if (m.status == "locked") MemoryTag("已锁定", Wx.AmberSoft, Color(0xFF9B6300))
@@ -160,7 +176,7 @@ fun MemoryScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                                         scope.launch {
                                             when (val r = vm.api.restoreMemory(m.id)) {
                                                 is ApiResult.Success -> { vm.show("已恢复这条记忆"); reload() }
-                                                is ApiResult.Failure -> vm.show("恢复失败：${r.message.ifBlank { r.code }}")
+                                                is ApiResult.Failure -> vm.show("恢复失败：${userErrorText(r.code, r.message)}")
                                             }
                                             memoryActionBusy = false
                                         }
@@ -172,7 +188,7 @@ fun MemoryScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                                     enabled = !memoryActionBusy,
                                     onClick = { confirmForget = m },
                                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                ) { Text("让她忘记", fontSize = 11.sp, color = Wx.Danger) }
+                                ) { Text("不再用这条记忆", fontSize = 11.sp, color = Wx.Danger) }
                             }
                         }
                     }
@@ -182,7 +198,7 @@ fun MemoryScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 item { Text("没有符合条件的记忆。", fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.padding(20.dp)) }
             }
         }
-        Text("强度显示 强/中/弱/已淡忘；已遗忘只是不再参与对话，记录不会删除，可随时恢复。", fontSize = 10.5.sp,
+        Text("记忆的深浅显示为“深、中、浅、慢慢淡忘”；“已搁置”只是不再用于聊天，记录不会删除，可以随时恢复。", fontSize = 10.5.sp,
             color = Wx.Sub, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
     }
 
@@ -194,18 +210,18 @@ fun MemoryScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     Text(d.content, fontSize = 14.sp, color = Wx.Text, lineHeight = 21.sp)
                     Spacer(Modifier.height(8.dp))
                     val dForgotten = d.forgotten || d.strengthWord == "已遗忘"
-                    val dStrength = when {
+                    val dStrengthRaw = when {
                         dForgotten -> "已遗忘"
                         d.strengthWord.isBlank() -> "强"
                         else -> d.strengthWord
                     }
-                    Text("类型：${MemoryTypes[d.type] ?: d.type}${if (d.kind == "reminder") " · 提醒" else ""}　强度：$dStrength　视角：${Perspectives[d.perspective] ?: d.perspective}${if (dForgotten) "　已遗忘" else ""}",
+                    Text("类型：${MemoryTypes[d.type] ?: d.type}${if (d.kind == "reminder") " · 要记住的事" else ""}　印象深浅：${memoryStrengthLabel(dStrengthRaw)}　她怎么知道：${Perspectives[d.perspective] ?: d.perspective}${if (dForgotten) "　已搁置" else ""}",
                         fontSize = 12.sp, color = Wx.Sub)
                     if (d.sourceTurns.isNotEmpty()) {
-                        Text("来源轮次：${d.sourceTurns.joinToString("、")}", fontSize = 11.sp, color = Wx.Sub,
+                        Text("来自哪几次对话：${d.sourceTurns.joinToString("、")}", fontSize = 11.sp, color = Wx.Sub,
                             modifier = Modifier.padding(top = 4.dp))
                     }
-                    Text("被检索到时，它会出现在提示词里并让强度回弹；长期不提到会慢慢变淡。",
+                    Text("聊天提到相关词时，这条记忆会被想起、重新变得重要；很久没提到会慢慢变淡。",
                         fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(top = 8.dp), lineHeight = 17.sp)
                 }
             },
@@ -216,7 +232,7 @@ fun MemoryScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                         scope.launch {
                             when (val r = vm.api.lockMemory(d.id)) {
                                 is ApiResult.Success -> { vm.show("已锁定"); reload() }
-                                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                             }
                         }
                     }) { Text("锁定这条", color = Wx.Blue) }
@@ -243,7 +259,7 @@ fun MemoryScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     val rv = review
     if (rv != null) {
         WxAlertDialog(onDismissRequest = { review = null }, containerColor = Color.White,
-            title = { Text("记忆整理提醒") },
+            title = { Text("整理建议") },
             text = {
                 Column {
                     if (rv.duplicates.isEmpty() && rv.contradictions.isEmpty()) {
@@ -268,10 +284,10 @@ fun MemoryScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                         }
                     }
                     if (rv.supersededGroups > 0) {
-                        Text("另有 ${rv.supersededGroups} 组已被新记忆替代的旧版本，可在详情里查看版本。",
+                        Text("还有 ${rv.supersededGroups} 组旧内容已被新内容替换，可在详情里看修改记录。",
                             fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(top = 10.dp))
                     }
-                    Text("这里只做提醒，不会自动合并或删除；选中记忆后可点编辑生成新版本。",
+                    Text("这里只做提醒，不会自动合并或删除；选中一条记忆后可以点编辑，保存成新一版。",
                         fontSize = 10.5.sp, color = Wx.Sub, modifier = Modifier.padding(top = 10.dp))
                 }
             },
@@ -282,9 +298,9 @@ fun MemoryScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     if (cf != null) {
         WxAlertDialog(
             onDismissRequest = { confirmForget = null },
-            title = { Text("让她忘记？") },
+            title = { Text("不再用这条记忆？") },
             text = {
-                Text("这条内容会标记为「已遗忘」，不再参与对话或提示词，但记录不会删除，之后可以随时恢复。",
+                Text("这条内容会标成「已搁置」，不再用于聊天或带给 AI 的内容；记录不会删除，之后可以随时恢复。",
                     fontSize = 13.sp, color = Wx.Sub, lineHeight = 20.sp)
             },
             confirmButton = {
@@ -293,12 +309,12 @@ fun MemoryScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     memoryActionBusy = true
                     scope.launch {
                         when (val r = vm.api.forgetMemory(cf.id)) {
-                            is ApiResult.Success -> { vm.show("已标记为已遗忘，不再参与对话"); reload() }
-                            is ApiResult.Failure -> vm.show("标记遗忘失败：${r.message.ifBlank { r.code }}")
+                            is ApiResult.Success -> { vm.show("已搁置，不再用于聊天"); reload() }
+                            is ApiResult.Failure -> vm.show("搁置这条记忆失败：${userErrorText(r.code, r.message)}")
                         }
                         memoryActionBusy = false
                     }
-                }) { Text("让她忘记", color = Wx.Danger) }
+                }) { Text("不再用这条记忆", color = Wx.Danger) }
             },
             dismissButton = { TextButton(enabled = !memoryActionBusy, onClick = { confirmForget = null }) { Text("取消", color = Wx.Sub) } },
         )
@@ -307,13 +323,13 @@ fun MemoryScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     if (remindOpen) {
         WxAlertDialog(
             onDismissRequest = { if (!remindSaving) remindOpen = false },
-            title = { Text("提醒她一件事") },
+            title = { Text("让她记住一件事") },
             text = {
                 Column {
-                    Text("写下一件希望她记得或主动提起的事（1–1000 字）。",
+                    Text("写一件希望她记住、或在合适时主动提起的事（1–1000 字）。",
                         fontSize = 12.sp, color = Wx.Sub, lineHeight = 18.sp)
                     Spacer(Modifier.height(6.dp))
-                    WxField("提醒内容", remindText, { remindText = reminderTakeCodePoints(it, 1000) },
+                    WxField("要记住的事", remindText, { remindText = reminderTakeCodePoints(it, 1000) },
                         placeholder = "比如：下周三是我的生日", singleLine = false, minLines = 3)
                     Text("${reminderCodePointCount(remindText)}/1000", fontSize = 10.5.sp, color = Wx.Sub,
                         textAlign = TextAlign.End, modifier = Modifier.fillMaxWidth().padding(top = 2.dp))
@@ -323,18 +339,18 @@ fun MemoryScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 TextButton(enabled = !remindSaving, onClick = {
                     val content = remindText.trim()
                     if (!reminderContentValid(remindText)) {
-                        vm.show("提醒内容必须是 1 到 1000 字")
+                        vm.show("要记住的事要填 1 到 1000 字")
                     } else {
                         remindSaving = true
                         scope.launch {
                             when (val r = vm.api.createReminder(cid, content)) {
                                 is ApiResult.Success -> {
-                                    vm.show("已添加提醒")
+                                    vm.show("已添加要记住的事")
                                     remindOpen = false
                                     remindText = ""
                                     reload()
                                 }
-                                is ApiResult.Failure -> vm.show("提醒保存失败：${r.message.ifBlank { r.code }}")
+                                is ApiResult.Failure -> vm.show("要记住的事保存失败：${userErrorText(r.code, r.message)}")
                             }
                             remindSaving = false
                         }
@@ -368,7 +384,7 @@ private fun MemoryEditSheet(vm: AppViewModel, m: Memory, onDismiss: () -> Unit, 
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp).padding(bottom = 22.dp)) {
             WxSheetHeader("编辑记忆",
-                if (m.status == "locked") "已锁定：保存会生成新版本并保持锁定" else "旧内容不会删除，会保留在版本历史里")
+                if (m.status == "locked") "已锁住：保存会生成新一版并保持锁住" else "旧内容不会删掉，会保留在修改记录里")
             Text("类型", fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.padding(top = 6.dp))
             Row(Modifier.padding(vertical = 4.dp).horizontalScroll(rememberScrollState())) {
                 MemoryTypes.forEach { (key, label) ->
@@ -378,10 +394,10 @@ private fun MemoryEditSheet(vm: AppViewModel, m: Memory, onDismiss: () -> Unit, 
                 }
             }
             WxField("记忆内容", content, { content = it.take(4000) }, singleLine = false, minLines = 3)
-            WxField("关键词（逗号分隔，最多 8 个）", keywords, { keywords = it })
-            WxField("别名（逗号分隔，最多 8 个）", aliases, { aliases = it })
-            WxField("证据原文", evidence, { evidence = it.take(2000) }, singleLine = false, minLines = 2)
-            Text("视角", fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.padding(top = 8.dp))
+            WxField("关键词（用逗号分开，最多 8 个）", keywords, { keywords = it })
+            WxField("别名（用逗号分开，最多 8 个）", aliases, { aliases = it })
+            WxField("当时的原话", evidence, { evidence = it.take(2000) }, singleLine = false, minLines = 2)
+            Text("她怎么知道", fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.padding(top = 8.dp))
             Row(Modifier.padding(vertical = 4.dp).horizontalScroll(rememberScrollState())) {
                 Perspectives.forEach { (key, label) ->
                     FilterChip(selected = perspective == key, onClick = { perspective = key },
@@ -391,21 +407,21 @@ private fun MemoryEditSheet(vm: AppViewModel, m: Memory, onDismiss: () -> Unit, 
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(Modifier.weight(1f)) {
-                    WxField("置信度 0–1", confidence, { confidence = it.filter { c -> c.isDigit() || c == '.' }.take(5) })
+                    WxField("可信程度（0–1）", confidence, { confidence = it.filter { c -> c.isDigit() || c == '.' }.take(5) })
                 }
                 Box(Modifier.weight(1f)) {
-                    WxField("重要度 0–1", importance, { importance = it.filter { c -> c.isDigit() || c == '.' }.take(5) })
+                    WxField("重要程度（0–1）", importance, { importance = it.filter { c -> c.isDigit() || c == '.' }.take(5) })
                 }
             }
-            Text("只追加新版本，旧记忆会标为已替代；不会物理删除历史。",
+            Text("每次修改只新增一版，旧内容会标为“已被替换”，旧记录不会删掉。",
                 fontSize = 10.5.sp, color = Wx.Sub, modifier = Modifier.padding(top = 8.dp))
-            WxSheetButtons(saveText = if (saving) "保存中…" else "保存为新版本",
+            WxSheetButtons(saveText = if (saving) "保存中…" else "保存成新一版",
                 saveEnabled = !saving && content.isNotBlank(), onCancel = onDismiss,
                 onSave = {
                     val conf = confidence.toDoubleOrNull()
                     val imp = importance.toDoubleOrNull()
                     if (conf == null || conf !in 0.0..1.0 || imp == null || imp !in 0.0..1.0) {
-                        vm.show("置信度和重要度填 0–1")
+                        vm.show("可信程度和重要程度都请填 0 到 1 之间的小数（越高越可信 / 越重要）")
                         return@WxSheetButtons
                     }
                     saving = true
@@ -420,8 +436,8 @@ private fun MemoryEditSheet(vm: AppViewModel, m: Memory, onDismiss: () -> Unit, 
                     }
                     scope.launch {
                         when (val r = vm.api.editMemory(m.id, body.toString())) {
-                            is ApiResult.Success -> { vm.show("已保存为新版本"); onSaved() }
-                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                            is ApiResult.Success -> { vm.show("已保存成新一版"); onSaved() }
+                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                         }
                         saving = false
                     }

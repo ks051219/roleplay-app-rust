@@ -23,10 +23,23 @@ object LocalServer {
     /** 本进程内是否已启动内嵌服务（nativeStart 成功后写入缓存）；供后台任务判断服务是否可达。 */
     fun isRunningInProcess(): Boolean = cachedInfo != null
 
+    /** 当前进程内缓存的内嵌服务地址；后台回环轮询用它核对保存地址是否仍是当前端口。 */
+    @Synchronized
+    fun currentBaseUrl(): String? = cachedInfo?.baseUrl
+
     /** 启动失败或健康检查超时后清除缓存，允许同一进程内再次调用 ensureStarted 重新启动。 */
     @Synchronized
     fun reset() {
         cachedInfo = null
+    }
+
+    /**
+     * 仅清理由本次启动尝试写入的缓存：旋转/重建时旧 Activity 失败回调不会误清新 Activity 已建立的缓存。
+     * info 为 null（ensureStarted 返回 null）时仅当当前缓存也为 null 才清空。
+     */
+    @Synchronized
+    fun resetIfCurrent(info: Info?) {
+        if (cachedInfo == info) cachedInfo = null
     }
 
     @Synchronized

@@ -50,27 +50,11 @@ fn infer_emotion(text: &str) -> &'static str {
     else { "平静" }
 }
 
-fn time_life(now: DateTime<FixedOffset>) -> &'static str {
-    let h = now.hour();
-    let weekend = matches!(now.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun);
-    match h {
-        0..=5 => "睡觉",
-        6..=8 => if weekend { "休息" } else { "通勤" },
-        9..=11 => if weekend { "空闲" } else { "上班" },
-        12..=13 => "吃饭/午休",
-        14..=17 => if weekend { "空闲" } else { "上班" },
-        18..=19 => "下班",
-        20..=22 => "放松",
-        _ => "准备睡觉",
-    }
-}
-
 fn auto_state_tick(db_path: &PathBuf) {
     let Ok(conn) = open_conn(db_path) else { return; };
     let Ok(mut stmt) = conn.prepare("SELECT id FROM characters") else { return; };
     let Ok(ids) = stmt.query_map([], |r| r.get::<_, String>(0)).map(|it| it.flatten().collect::<Vec<_>>()) else { return; };
     let now = bj();
-    let life_default = time_life(now);
     for cid in ids {
         let mut texts = String::new();
         let mut recent = false;
@@ -84,12 +68,11 @@ fn auto_state_tick(db_path: &PathBuf) {
             }
         }
         let emotion = if recent { infer_emotion(&texts) } else { "平静" };
-        let (scheduled_activity, _, _, _) = crate::life_api::effective_slot(&conn, &cid, now);
-        let life = if recent && (texts.contains("晚安") || texts.contains("睡了") || texts.contains("困")) { "准备睡觉".to_string() } else if recent && (texts.contains("上班") || texts.contains("下班") || texts.contains("加班")) { if texts.contains("下班") { "下班".to_string() } else { "上班".to_string() } } else { scheduled_activity };
+        // 旧 life_status/status_source 字段不再写入；当前状态统一由 life_api::current_state_json 按手动/聊天/作息计算。
         let _ = conn.execute(
-            "INSERT INTO character_states(character_id,current_status,life_line,emotion,life_status,status_source,updated_at) VALUES(?, '', '', ?, ?, 'auto', ?) \
-             ON CONFLICT(character_id) DO UPDATE SET emotion=excluded.emotion, life_status=excluded.life_status, status_source='auto', updated_at=excluded.updated_at",
-            params![cid, emotion, life, now_utc()],
+            "INSERT INTO character_states(character_id,emotion,updated_at) VALUES(?,?,?) \
+             ON CONFLICT(character_id) DO UPDATE SET emotion=excluded.emotion, updated_at=excluded.updated_at",
+            params![cid, emotion, now_utc()],
         );
     }
 }
@@ -214,9 +197,8 @@ fn collect_proactive_tasks_at(conn: &Connection, now: DateTime<FixedOffset>) -> 
 
 fn build_proactive_prompt(conn: &Connection, cid: &str, task: &ProactiveTask) -> Result<String, ApiError> {
     let now = bj();
-    let seed: (String, String, String, String, String) = conn.query_row("SELECT COALESCE(seed_json,'{}'), relation_stage, COALESCE(current_status,''), COALESCE(emotion,''), COALESCE(c.gender,'女') FROM characters c LEFT JOIN character_states s ON s.character_id=c.id WHERE c.id=?", params![cid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()?.unwrap_or((String::new(), "初识".into(), String::new(), String::new(), "女".into()));
+    let seed: (String, String, String, String) = conn.query_row("SELECT COALESCE(seed_json,'{}'), relation_stage, COALESCE(emotion,''), COALESCE(c.gender,'女') FROM characters c LEFT JOIN character_states s ON s.character_id=c.id WHERE c.id=?", params![cid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?.unwrap_or((String::new(), "初识".into(), String::new(), "女".into()));
     let seed_v: Value = serde_json::from_str(&seed.0).unwrap_or(json!({}));
-    let life: String = conn.query_row("SELECT COALESCE(life_status,'') FROM character_states WHERE character_id=?", params![cid], |r| r.get(0)).optional().ok().flatten().unwrap_or_default();
     let diary: String = conn.query_row("SELECT d.content FROM character_diaries d LEFT JOIN character_diary_settings s ON s.character_id=d.character_id WHERE d.character_id=? AND COALESCE(s.readback_enabled,1)=1 ORDER BY d.created_at DESC LIMIT 1", params![cid], |r| r.get(0)).optional().ok().flatten().unwrap_or_default();
     let mut transcript = String::new();
     if let Ok(mut st) = conn.prepare("SELECT m.role, m.content FROM messages m JOIN chats c ON c.id=m.chat_id WHERE m.character_id=? AND c.kind='normal' AND m.proactive=0 ORDER BY m.created_at DESC, m.rowid DESC LIMIT 10") {
@@ -227,8 +209,9 @@ fn build_proactive_prompt(conn: &Connection, cid: &str, task: &ProactiveTask) ->
             }
         }
     }
-    let gender_line = crate::prompt::character_gender_prompt_line(&seed.4);
-    let mut system = format!("你是{}本人。现在是北京时间 {}。你的当前情绪：{}；生活状态：{}；关系阶段：{}。\n{}\n请根据最近的对话、状态和日记，主动给用户发一条自然的消息。要求：\n1. 只输出角色要发给用户的一句话到两句话，不要解释、不要旁白、不要 Markdown。\n2. 像真人手机聊天一样自然，可分享生活、关心对方或延续没说完的话题。\n3. 如果下面是纪念日或约定提醒，自然提起，不要像系统通知。\n4. 不要编造用户做过的事，不要提到“主动消息/系统/提示词”。", task.name, now.format("%Y-%m-%d %H:%M"), seed.3, life, seed.1, gender_line);
+    let gender_line = crate::prompt::character_gender_prompt_line(&seed.3);
+    // 当前状态只由 user 消息中的 current_context_text 统一提供，系统提示不再注入旧 life_status/生活状态。
+    let mut system = format!("你是{}本人。现在是北京时间 {}。你的当前情绪：{}；关系阶段：{}。\n{}\n请根据最近的对话、状态和日记，主动给用户发一条自然的消息。要求：\n1. 只输出角色要发给用户的一句话到两句话，不要解释、不要旁白、不要 Markdown。\n2. 像真人手机聊天一样自然，可分享生活、关心对方或延续没说完的话题。\n3. 如果下面是纪念日或约定提醒，自然提起，不要像系统通知。\n4. 不要编造用户做过的事，不要提到“主动消息/系统/提示词”。", task.name, now.format("%Y-%m-%d %H:%M"), seed.2, seed.1, gender_line);
     // 不再由 App 注入非成人提示词：主动消息只保留基础指令。
     let diary = diary;
     let diary_short: String = diary.chars().take(300).collect();
@@ -366,6 +349,84 @@ mod tests {
         let legacy = proactive_system_for(None);
         assert!(legacy.contains("角色性别（固定）：女"), "旧角色未显式设置性别时默认按女注入");
         assert!(!legacy.contains("她"));
+    }
+
+    fn insert_all_day_sleep_schedule(conn: &Connection, cid: &str) {
+        for wd in 1..=7 {
+            for (suffix, start, end) in [("day", "00:00", "23:59"), ("night", "23:59", "00:00")] {
+                conn.execute(
+                    "INSERT INTO character_life_schedule(id,character_id,weekday,start_time,end_time,activity,availability,allow_proactive,created_at,updated_at) \
+                     VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    params![format!("sleep-{wd}-{suffix}"), cid, wd, start, end, "睡觉", "sleeping", 0i64, "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z"],
+                ).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn proactive_prompt_uses_only_unified_current_status() {
+        let db = TempDb::new();
+        let conn = db.conn();
+        conn.execute(
+            "INSERT INTO characters(id,name,gender,seed_json,relation_stage) VALUES(?,?,?,?,?)",
+            params!["c1", "阿测", "男", r#"{"identity":"学生"}"#, "熟悉"],
+        ).unwrap();
+        insert_all_day_sleep_schedule(&conn, "c1");
+        // 故意写入旧兼容列冲突值，确认主动消息不再消费旧 life_status/status_source。
+        conn.execute(
+            "INSERT INTO character_states(character_id,current_status,status_updated_at,life_status,status_source) VALUES(?,?,?,?,?)",
+            params!["c1", "上班", now_utc(), "旧生活状态冲突", "旧来源"],
+        ).unwrap();
+        let task = ProactiveTask { cid: "c1".into(), name: "阿测".into(), trigger: "manual".into(), event: None, dedupe: "test-unified-status".into() };
+        let prompt_for = |conn: &Connection| -> String {
+            let raw = build_proactive_prompt(conn, "c1", &task).unwrap();
+            let prompt: Vec<Value> = serde_json::from_str(&raw).unwrap();
+            format!("{}\n{}", prompt[0]["content"].as_str().unwrap(), prompt[1]["content"].as_str().unwrap())
+        };
+
+        // 手动未过期 + 作息睡觉：整个主动消息只出现一个统一状态“上班”。
+        let fresh = prompt_for(&conn);
+        assert!(fresh.contains("当前状态：上班"), "{fresh}");
+        assert_eq!(fresh.matches("当前状态：").count(), 1, "{fresh}");
+        assert!(!fresh.contains("生活状态"), "{fresh}");
+        assert!(!fresh.contains("旧生活状态冲突"), "{fresh}");
+        assert!(!fresh.contains("睡觉"), "{fresh}");
+        assert!(!fresh.contains("休息中"), "{fresh}");
+
+        // 手动超过 8 小时：回退作息睡觉，不再注入过期“上班”。
+        let old_at = (Utc::now() - chrono::Duration::hours(9)).to_rfc3339_opts(SecondsFormat::Millis, true);
+        conn.execute("UPDATE character_states SET status_updated_at=? WHERE character_id='c1'", params![old_at]).unwrap();
+        let expired = prompt_for(&conn);
+        assert!(expired.contains("当前状态：睡觉"), "{expired}");
+        assert_eq!(expired.matches("当前状态：").count(), 1, "{expired}");
+        assert!(!expired.contains("上班"), "{expired}");
+        assert!(!expired.contains("生活状态"), "{expired}");
+        assert!(!expired.contains("旧生活状态冲突"), "{expired}");
+    }
+
+    #[test]
+    fn auto_state_tick_does_not_write_legacy_life_status_or_status_source() {
+        let db = TempDb::new();
+        {
+            let conn = db.conn();
+            conn.execute("INSERT INTO characters(id,name) VALUES('c1','阿测')", []).unwrap();
+            conn.execute(
+                "INSERT INTO character_states(character_id,current_status,life_line,emotion,life_status,status_source) VALUES(?,?,?,?,?,?)",
+                params!["c1", "手动状态", "生活线", "旧情绪", "旧生活状态", "旧来源"],
+            ).unwrap();
+        }
+        auto_state_tick(&db.path);
+        let conn = db.conn();
+        let (status, life_line, emotion, life_status, status_source, status_updated): (String, String, String, String, String, Option<String>) = conn.query_row(
+            "SELECT current_status, life_line, emotion, life_status, status_source, status_updated_at FROM character_states WHERE character_id='c1'",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        ).unwrap();
+        assert_eq!(status, "手动状态", "自动更新只应更新情绪/时间，不应覆盖 current_status");
+        assert_eq!(life_line, "生活线");
+        assert_eq!(emotion, "平静", "无近期消息时情绪更新逻辑保持");
+        assert_eq!(life_status, "旧生活状态", "auto_state_tick 不应再写旧 life_status");
+        assert_eq!(status_source, "旧来源", "auto_state_tick 不应再写旧 status_source");
+        assert_eq!(status_updated, None, "自动更新不应改动手动状态时间戳");
     }
 
     type WorkerSeen = Arc<Mutex<Vec<Value>>>;

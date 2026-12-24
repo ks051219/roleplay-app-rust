@@ -132,7 +132,7 @@ fun AvatarPickerDialog(
                 Spacer(Modifier.height(8.dp))
                 AvatarOption(
                     title = "恢复默认头像",
-                    desc = if (hasAvatar) "删除本机头像，回到原来的色块 + 首字" else "当前没有设置本地头像",
+                    desc = if (hasAvatar) "删除这张头像，回到原来的色块 + 首字" else "当前没有设置头像",
                     enabled = hasAvatar && !busy,
                 ) {
                     if (!busy) {
@@ -150,7 +150,7 @@ fun AvatarPickerDialog(
                     }
                 }
                 Spacer(Modifier.height(8.dp))
-                Text("只存本机，换手机或删 App 后会没。", fontSize = 11.sp, color = Wx.Sub)
+                Text("只保存在手机上，换手机或删除 App 后会消失。", fontSize = 11.sp, color = Wx.Sub)
             }
         },
         confirmButton = {

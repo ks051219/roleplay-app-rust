@@ -57,15 +57,20 @@ pub async fn export_character(
         let summaries = ss.query_map(params![cid], |r| Ok(json!({"title": r.get::<_,String>(0)?, "content": r.get::<_,String>(1)?, "created_at": r.get::<_,String>(2)?})))?.collect::<Result<Vec<_>,_>>()?;
         let mut ms2 = conn.prepare("SELECT title, date_text, recurring, note FROM character_milestones WHERE character_id=? ORDER BY date_text ASC")?;
         let milestones = ms2.query_map(params![cid], |r| Ok(json!({"title": r.get::<_,String>(0)?, "date": r.get::<_,String>(1)?, "recurring": r.get::<_,i64>(2)? != 0, "note": r.get::<_,String>(3)?})))?.collect::<Result<Vec<_>,_>>()?;
-        let state_row = conn.query_row("SELECT current_status, life_line, COALESCE(emotion,''), COALESCE(life_status,''), updated_at FROM character_states WHERE character_id=?", params![cid], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(3)?, r.get::<_,Option<String>>(4)?))).optional()?;
-        let data = json!({"character": {"id": cid, "name": c.0, "gender": c.7, "age": c.1, "relation_stage": c.2, "training_stage": c.3, "heart_defense_stage": c.4, "story_days": c.6}, "messages": msgs, "diaries": diaries, "memories": memories, "summaries": summaries, "milestones": milestones, "state": state_row});
+        // 导出统一状态：与页面/提示词同源，无 character_states 行时也会回退到作息/默认时段。
+        let state_value = crate::life_api::current_state_json(&conn, &cid)?;
+        let data = json!({"character": {"id": cid, "name": c.0, "gender": c.7, "age": c.1, "relation_stage": c.2, "training_stage": c.3, "heart_defense_stage": c.4, "story_days": c.6}, "messages": msgs, "diaries": diaries, "memories": memories, "summaries": summaries, "milestones": milestones, "state": state_value.clone()});
         if format == "json" {
             let content = serde_json::to_string_pretty(&data).unwrap_or_default();
             return Ok(json!({"filename": format!("{}-export.json", safe_file_name(&cname)), "format": "json", "content": content}));
         }
         let mut out = String::new();
         out.push_str(&format!("# {} 的角色档案\n\n- 年龄：{}\n- 性别：{}\n- 关系阶段：{}\n- 默契阶段：{}\n- 心防：{}\n- 剧情天数：{:.1}\n\n", c.0, c.1.map(|v| v.to_string()).unwrap_or_else(|| "未设置".into()), c.7, c.2, c.3, c.4, c.6));
-        if let Some((cur, life, emo, lifes, _)) = state_row { out.push_str(&format!("## 当前状态\n- 状态：{}\n- 情绪：{}\n- 生活：{}\n- 生活线：{}\n\n", cur, emo, lifes, life)); }
+        let state_status = state_value.get("current_status").and_then(Value::as_str).unwrap_or("");
+        let state_life = state_value.get("life_status").and_then(Value::as_str).unwrap_or("");
+        let state_emotion = state_value.get("emotion").and_then(Value::as_str).unwrap_or("");
+        let state_life_line = state_value.get("life_line").and_then(Value::as_str).unwrap_or("");
+        out.push_str(&format!("## 当前状态\n- 状态：{}\n- 情绪：{}\n- 生活：{}\n- 生活线：{}\n\n", state_status, state_emotion, state_life, state_life_line));
         out.push_str("## 聊天记录\n\n");
         for m in &msgs { out.push_str(&format!("**{}**（{}）\n{}\n\n", role_name(m["role"].as_str().unwrap_or(""), &cname), m["created_at"].as_str().unwrap_or(""), m["content"].as_str().unwrap_or(""))); }
         if !diaries.is_empty() { out.push_str("\n## 角色日记\n\n"); for d in &diaries { out.push_str(&format!("### {}\n{}\n\n（{}）\n\n", d["title"].as_str().unwrap_or("日记"), d["content"].as_str().unwrap_or(""), d["created_at"].as_str().unwrap_or(""))); } }
@@ -102,12 +107,15 @@ pub async fn export_group(State(state): State<AppState>, headers: HeaderMap, Axu
     Ok(Json(value))
 }
 
-const BACKUP_TABLES: [&str; 33] = [
+const BACKUP_TABLES: [&str; 45] = [
     "characters","chats","messages","turns","character_states","character_diaries","character_diary_settings",
     "chapter_summaries","character_milestones","character_invitations","character_conflicts","character_album",
-    "growth_events","growth_goals","character_addresses","training_events","world_entries","memories","memory_terms",
-    "memory_versions","persona_profiles","persona_items","persona_verdicts","proactive_settings","proactive_read_state",
-    "proactive_log","open_loops","jobs","chat_groups","chat_group_members","group_messages","story_saves","app_settings",
+    "character_openings","character_examples","character_life_schedule","character_life_overrides",
+    "character_relations","character_relation_events","growth_events","growth_goals","character_addresses",
+    "training_events","world_entries","memories","memory_terms","memory_versions","persona_profiles",
+    "persona_items","persona_verdicts","proactive_settings","proactive_read_state","proactive_log",
+    "open_loops","jobs","state_defs","state_changes","state_values","state_extract_attempts",
+    "theater_recaps","turn_traces","chat_groups","chat_group_members","group_messages","story_saves","app_settings",
 ];
 
 fn sql_to_json(v: ValueRef<'_>) -> Value {
@@ -386,6 +394,114 @@ mod tests {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
     }
 
+    const NEW_BACKUP_TABLES: [&str; 12] = [
+        "character_relations", "character_relation_events", "character_openings", "character_examples",
+        "character_life_schedule", "character_life_overrides", "state_defs", "state_changes",
+        "state_values", "theater_recaps", "turn_traces", "state_extract_attempts",
+    ];
+
+    fn seed_backup_fixture(conn: &Connection) {
+        conn.execute_batch(
+            r#"INSERT INTO characters(id,name) VALUES('c1','阿备'),('c2','阿二');
+             INSERT INTO chats(id,character_id,title,kind,created_at,updated_at) VALUES('chat1','c1','会话','normal','2026-12-23T09:00:00.000Z','2026-12-23T09:00:00.000Z');
+             INSERT INTO turns(id,character_id,chat_id,seq,status,created_at,completed_at) VALUES('turn1','c1','chat1',1,'done','2026-12-23T09:00:00.000Z','2026-12-23T09:01:00.000Z');
+             INSERT INTO character_relations(id,character_id,target_character_id,target_name,relation_type,familiarity,trust,closeness,tension,summary,updated_at) VALUES('rel1','c1','c2','阿二','朋友',0.5,0.6,0.7,0.1,'关系备注','2026-12-23T09:00:00.000Z');
+             INSERT INTO character_relation_events(id,character_id,target_character_id,target_name,kind,relation_type,familiarity,trust,closeness,tension,summary,source_message_id,created_at) VALUES('ev1','c1','c2','阿二','update','朋友',0.5,0.6,0.7,0.1,'事件备注','msg-src','2026-12-23T09:00:01.000Z');
+             INSERT INTO character_openings(id,character_id,title,content,source) VALUES('open1','c1','开场','开场白内容','manual');
+             INSERT INTO character_examples(id,character_id,title,content) VALUES('ex1','c1','示例','示例内容');
+             INSERT INTO character_life_schedule(id,character_id,weekday,start_time,end_time,activity,availability,allow_proactive,created_at,updated_at) VALUES('ls1','c1',1,'09:00','10:00','散步','free',1,'2026-12-23T09:00:00.000Z','2026-12-23T09:00:00.000Z');
+             INSERT INTO character_life_overrides(character_id,date,activity,availability,allow_proactive,note,updated_at) VALUES('c1','2026-12-23','休息','free',1,'备注','2026-12-23T09:00:00.000Z');
+             INSERT INTO state_defs(id,character_id,name,label,initial_json,created_at,updated_at) VALUES('def1','c1','mood','心情','"平静"','2026-12-23T09:00:00.000Z','2026-12-23T09:00:00.000Z');
+             INSERT INTO state_changes(id,character_id,chat_id,turn_id,assistant_message_id,op,name,payload_json,created_at) VALUES('sc1','c1','chat1','turn1','msg1','set','mood','{"value":"开心"}','2026-12-23T09:00:02.000Z');
+             INSERT INTO state_values(chat_id,name,value_json,updated_turn_id,updated_at) VALUES('chat1','mood','"开心"','turn1','2026-12-23T09:00:02.000Z');
+             INSERT INTO state_extract_attempts(id,character_id,chat_id,turn_id,assistant_message_id,status,ops_count,error_message,created_at,finished_at) VALUES('sea1','c1','chat1','turn1','msg1','updated',1,'','2026-12-23T09:00:01.000Z','2026-12-23T09:00:02.000Z');
+             INSERT INTO theater_recaps(id,character_id,chat_id,content,ended_at,created_at,recap_kind) VALUES('rec1','c1','chat1','回顾内容','2026-12-23T09:00:00.000Z','2026-12-23T09:00:00.000Z','short');
+             INSERT INTO turn_traces(turn_id,character_id,chat_id,layers_json,created_at) VALUES('turn1','c1','chat1','[]','2026-12-23T09:00:00.000Z');"#
+        ).unwrap();
+    }
+
+    #[test]
+    fn backup_table_list_exists_and_covers_new_business_tables() {
+        let db = TempDb::new();
+        let conn = db.conn();
+        assert_eq!(BACKUP_TABLES.len(), 45);
+        assert!(!BACKUP_TABLES.contains(&"schema_migrations"));
+        for table in BACKUP_TABLES {
+            assert!(table_exists(&conn, table), "backup table missing: {table}");
+        }
+        let pos = |name: &str| BACKUP_TABLES.iter().position(|t| *t == name).unwrap();
+        for table in NEW_BACKUP_TABLES {
+            assert!(BACKUP_TABLES.contains(&table), "new table missing from backup list: {table}");
+            assert!(pos(table) > pos("characters"), "child table must follow parent: {table}");
+        }
+        assert!(pos("turn_traces") > pos("turns"));
+        assert!(pos("character_relation_events") > pos("character_relations"));
+        assert!(pos("state_changes") > pos("state_defs"));
+    }
+
+    #[tokio::test]
+    async fn backup_restore_round_trips_new_tables_and_skips_password_hash() {
+        let source = TempDb::new();
+        {
+            let conn = source.conn();
+            seed_backup_fixture(&conn);
+            conn.execute(
+                "INSERT INTO app_settings(key,value,updated_at) VALUES('auth_password_hash','hash-secret','2026-12-23T09:00:00.000Z')",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO app_settings(key,value,updated_at) VALUES('normal_setting','keep-me','2026-12-23T09:00:00.000Z')",
+                [],
+            ).unwrap();
+        }
+        let source_state = source.state();
+        let source_headers = auth_headers(&source_state);
+        let Json(backup_json) = backup(State(source_state), source_headers).await.unwrap();
+        assert_eq!(backup_json["format"], "roleplay-backup");
+        assert_eq!(backup_json["version"], 1);
+        let tables = backup_json["tables"].as_object().unwrap();
+        assert!(!tables.contains_key("schema_migrations"));
+        for table in NEW_BACKUP_TABLES {
+            let rows = tables.get(table).and_then(Value::as_array)
+                .unwrap_or_else(|| panic!("backup missing table: {table}"));
+            assert_eq!(rows.len(), 1, "backup rows for {table}");
+        }
+        let settings = tables["app_settings"].as_array().unwrap();
+        assert!(settings.iter().any(|r| r["key"] == "normal_setting"));
+        assert!(!settings.iter().any(|r| r["key"] == "auth_password_hash"));
+
+        let target = TempDb::new();
+        let target_state = target.state();
+        let target_headers = auth_headers(&target_state);
+        let Json(restored) = restore(State(target_state), target_headers, Json(backup_json)).await.unwrap();
+        assert_eq!(restored["restored"], true);
+        let conn = target.conn();
+        for table in NEW_BACKUP_TABLES {
+            let count: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM \"{}\"", table), [], |r| r.get(0)).unwrap();
+            assert_eq!(count, 1, "restored rows for {table}");
+        }
+        let relation_target: String = conn.query_row(
+            "SELECT target_character_id FROM character_relations WHERE id='rel1'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(relation_target, "c2");
+        let def_initial: String = conn.query_row(
+            "SELECT initial_json FROM state_defs WHERE id='def1'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(def_initial, "\"平静\"");
+        let attempt_status: String = conn.query_row(
+            "SELECT status FROM state_extract_attempts WHERE id='sea1'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(attempt_status, "updated");
+        let normal_setting: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM app_settings WHERE key='normal_setting'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(normal_setting, 1);
+        let password_hash: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM app_settings WHERE key='auth_password_hash'", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(password_hash, 0);
+    }
+
     #[tokio::test]
     async fn export_character_includes_gender_in_json_and_markdown() {
         let db = TempDb::new();
@@ -410,5 +526,71 @@ mod tests {
         assert!(md.contains("- 性别：男"));
         assert!(md.contains("## 角色日记"));
         assert!(!md.contains("## 她的日记"));
+    }
+
+    #[tokio::test]
+    async fn export_character_uses_unified_state_even_without_character_states_row() {
+        let db = TempDb::new();
+        let state = db.state();
+        let headers = auth_headers(&state);
+        {
+            let conn = db.conn();
+            conn.execute("INSERT INTO characters(id,name,gender) VALUES(?,?,?)", params!["c1", "阿测", "男"]).unwrap();
+            // 只建作息、不建 character_states 行：导出也必须给出统一后的作息状态。
+            for wd in 1..=7 {
+                for (suffix, start, end) in [("day", "00:00", "23:59"), ("night", "23:59", "00:00")] {
+                    conn.execute(
+                        "INSERT INTO character_life_schedule(id,character_id,weekday,start_time,end_time,activity,availability,allow_proactive,created_at,updated_at) \
+                         VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        params![format!("sleep-{wd}-{suffix}"), "c1", wd, start, end, "睡觉", "sleeping", 0i64, "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z"],
+                    ).unwrap();
+                }
+            }
+        }
+
+        let Json(json_export) = export_character(State(state.clone()), headers.clone(), AxumPath("c1".into()), Query(query(&[("format", "json")]))).await.unwrap();
+        let content: Value = serde_json::from_str(json_export["content"].as_str().unwrap()).unwrap();
+        let st = &content["state"];
+        assert!(st.is_object(), "JSON 导出的 state 应为统一状态命名对象: {st}");
+        assert_eq!(st["current_status"], "睡觉");
+        assert_eq!(st["life_status"], "睡觉");
+        assert_eq!(st["manual_status"], "");
+        assert_eq!(st["status_source"], "auto:schedule");
+        assert_eq!(st["activity"], "睡觉");
+
+        let Json(md_export) = export_character(State(state.clone()), headers.clone(), AxumPath("c1".into()), Query(query(&[("format", "markdown")]))).await.unwrap();
+        let md = md_export["content"].as_str().unwrap();
+        assert!(md.contains("## 当前状态"));
+        assert!(md.contains("- 状态：睡觉"));
+        assert!(md.contains("- 生活：睡觉"));
+
+        // 手动新鲜状态优先；旧的 life_status/status_source 原始字段即使存在冲突值也不得进入导出。
+        {
+            let conn = db.conn();
+            conn.execute(
+                "INSERT INTO character_states(character_id,current_status,life_line,emotion,status_updated_at,life_status,status_source) VALUES(?,?,?,?,?,?,?)",
+                params!["c1", "上班", "准备搬家", "开心", now_utc(), "旧生活值", "旧来源"],
+            ).unwrap();
+        }
+        let Json(json_export2) = export_character(State(state.clone()), headers.clone(), AxumPath("c1".into()), Query(query(&[("format", "json")]))).await.unwrap();
+        let content2: Value = serde_json::from_str(json_export2["content"].as_str().unwrap()).unwrap();
+        let st2 = &content2["state"];
+        assert_eq!(st2["current_status"], "上班");
+        assert_eq!(st2["life_status"], "上班");
+        assert_eq!(st2["manual_status"], "上班");
+        assert_eq!(st2["status_source"], "manual");
+        assert_eq!(st2["emotion"], "开心");
+        assert_eq!(st2["life_line"], "准备搬家");
+        assert!(!st2.to_string().contains("旧生活值"), "旧 life_status 不得进入导出: {st2}");
+        assert!(!st2.to_string().contains("旧来源"), "旧 status_source 不得进入导出: {st2}");
+
+        let Json(md_export2) = export_character(State(state.clone()), headers.clone(), AxumPath("c1".into()), Query(query(&[("format", "markdown")]))).await.unwrap();
+        let md2 = md_export2["content"].as_str().unwrap();
+        assert!(md2.contains("- 状态：上班"));
+        assert!(md2.contains("- 生活：上班"));
+        assert!(md2.contains("- 情绪：开心"));
+        assert!(md2.contains("- 生活线：准备搬家"));
+        assert!(!md2.contains("旧生活值"));
+        assert!(!md2.contains("旧来源"));
     }
 }

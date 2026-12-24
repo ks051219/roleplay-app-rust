@@ -11,10 +11,10 @@ class ChatFailurePolicyTest {
 
     @Test
     fun outOfCharacter_showsToastOnce_notDisconnected_andClearsStreamState() {
-        val plan = ChatFailurePolicy.planStreamError("out_of_character", "回复偏离角色，可长按重新生成")
+        val plan = ChatFailurePolicy.planStreamError("out_of_character", "这条回复不太像她会说的话，可以长按重新生成")
         assertTrue(plan.outOfCharacter)
         assertFalse(plan.validationFailure)
-        assertEquals("回复偏离角色，可长按重新生成", plan.displayMessage)
+        assertEquals("这条回复不太像她会说的话，可以长按重新生成", plan.displayMessage)
         assertTrue("出戏提示只走一次 toast", plan.showToast)
         assertFalse("出戏提示不再同时写错误条", plan.showErrorBar)
         assertFalse("出戏提示没有需要保留的错误条", ChatFailurePolicy.preserveErrorBarOnReconnect(plan))
@@ -28,8 +28,8 @@ class ChatFailurePolicyTest {
     @Test
     fun adultContentErrors_showToast_clearPartialAndPlaceholder_notDisconnected() {
         for ((code, message) in listOf(
-            "adult_content_blocked" to "当前仅支持非深度内容，本次回复未采用，请调整话题后重试",
-            "adult_content_disabled" to "当前仅支持非深度内容，深度内容已关闭，请调整消息后重试",
+            "adult_content_blocked" to "当前只能写普通内容，这次回复没有采用。请换个话题再试。",
+            "adult_content_disabled" to "当前只能写普通内容，这次回复没有采用。请换个话题再试。",
         )) {
             val plan = ChatFailurePolicy.planStreamError(code, message)
             assertEquals(message, plan.displayMessage)
@@ -44,17 +44,17 @@ class ChatFailurePolicyTest {
             assertTrue("必须清掉本地占位，避免把失败内容当成功消息", plan.clearLocalPlaceholder)
             assertTrue("刷新历史对齐服务端（不保存露骨回复）", plan.refreshHistory)
         }
-        assertEquals("当前仅支持非深度内容，本次回复未采用，请调整话题后重试", ChatFailurePolicy.planStreamError("adult_content_blocked", null).displayMessage)
-        assertEquals("当前仅支持非深度内容，深度内容已关闭，请调整消息后重试", ChatFailurePolicy.planStreamError("adult_content_disabled", "  ").displayMessage)
+        assertEquals("当前只能写普通内容，这次回复没有采用。请换个话题再试。", ChatFailurePolicy.planStreamError("adult_content_blocked", null).displayMessage)
+        assertEquals("当前只能写普通内容，这次回复没有采用。请换个话题再试。", ChatFailurePolicy.planStreamError("adult_content_disabled", "  ").displayMessage)
         // 非流式 409 JSON（群聊/重新生成/动作失败）同样走 errorMessage，需得到相同中文兜底。
-        assertEquals("当前仅支持非深度内容，本次回复未采用，请调整话题后重试", ChatFailurePolicy.errorMessage("adult_content_blocked", null))
-        assertEquals("当前仅支持非深度内容，深度内容已关闭，请调整消息后重试", ChatFailurePolicy.errorMessage(" adult_content_disabled ", ""))
+        assertEquals("当前只能写普通内容，这次回复没有采用。请换个话题再试。", ChatFailurePolicy.errorMessage("adult_content_blocked", null))
+        assertEquals("当前只能写普通内容，这次回复没有采用。请换个话题再试。", ChatFailurePolicy.errorMessage(" adult_content_disabled ", ""))
         assertEquals("服务端自定义原因", ChatFailurePolicy.errorMessage("adult_content_blocked", " 服务端自定义原因 "))
     }
 
     @Test
     fun responseTruncated_showsToast_refreshesHistory_notDisconnected() {
-        val message = "回复达到长度上限，内容未写完，请重新生成或调大最大回复长度"
+        val message = ChatFailurePolicy.RESPONSE_TRUNCATED_FALLBACK
         val plan = ChatFailurePolicy.planStreamError("response_truncated", message)
         assertEquals(message, plan.displayMessage)
         assertFalse(plan.outOfCharacter)
@@ -86,7 +86,6 @@ class ChatFailurePolicyTest {
             val plan = ChatFailurePolicy.planStreamError(code, "服务端中文校验原因")
             assertTrue(plan.validationFailure)
             assertFalse(plan.outOfCharacter)
-            assertEquals("服务端中文校验原因", plan.displayMessage)
             assertTrue("错误条保留中文原因", plan.showErrorBar)
             assertTrue("校验错误条跨 reconnect 保留", ChatFailurePolicy.preserveErrorBarOnReconnect(plan))
             assertFalse("校验错误只保留常驻错误条，不重复 Snackbar", plan.showToast)
@@ -96,6 +95,22 @@ class ChatFailurePolicyTest {
             assertTrue(plan.clearPartial)
             assertTrue(plan.clearLocalPlaceholder)
         }
+        assertEquals(
+            "服务端中文校验原因。请稍后再试。",
+            ChatFailurePolicy.planStreamError("validation_error", "服务端中文校验原因").displayMessage,
+        )
+        assertEquals(
+            "设置没有保存成功，请重新输入后再试。",
+            ChatFailurePolicy.planStreamError("generation_budget_invalid", "服务端中文校验原因").displayMessage,
+        )
+        assertEquals(
+            "这条消息太长了，请缩短后再发。",
+            ChatFailurePolicy.planStreamError("message_too_long", "服务端中文校验原因").displayMessage,
+        )
+        assertEquals(
+            "这次要带的内容太多了，放不下。请把消息说短一点，或到「设置 → 回复设置」把“一次能带多少内容”调大。",
+            ChatFailurePolicy.planStreamError("prompt_budget_exceeded", "服务端中文校验原因").displayMessage,
+        )
         assertTrue(ChatFailurePolicy.isValidationFailure("anything", 422))
         assertFalse(ChatFailurePolicy.isValidationFailure("network_error", 0))
     }
@@ -104,7 +119,10 @@ class ChatFailurePolicyTest {
     fun promptBudgetExceeded_fromHttp500_isValidation_andKeepsErrorBarWithoutReconnect() {
         val plan = ChatFailurePolicy.planStreamError("prompt_budget_exceeded", "上下文预算不足，请调高上下文预算")
         assertTrue(plan.validationFailure)
-        assertEquals("上下文预算不足，请调高上下文预算", plan.displayMessage)
+        assertEquals(
+            "这次要带的内容太多了，放不下。请把消息说短一点，或到「设置 → 回复设置」把“一次能带多少内容”调大。",
+            plan.displayMessage,
+        )
         assertTrue(plan.showErrorBar)
         assertFalse("校验错误不重复 toast", plan.showToast)
         assertFalse("不误判为断线", plan.markDisconnected)
@@ -117,21 +135,27 @@ class ChatFailurePolicyTest {
     @Test
     fun networkError_prefersMessage_andFallsBackToCodeOnlyWhenMessageBlank() {
         val withMessage = ChatFailurePolicy.planStreamError("bad_response", "上游流中断")
-        assertEquals("上游流中断", withMessage.displayMessage)
+        assertEquals("上游流中断。请稍后再试。", withMessage.displayMessage)
         assertTrue(withMessage.showToast)
         assertTrue(withMessage.showErrorBar)
         assertTrue(withMessage.markDisconnected)
         assertTrue(withMessage.refreshHistory)
 
         val withoutMessage = ChatFailurePolicy.planStreamError("bad_response", " ")
-        assertEquals("请求失败：bad_response", withoutMessage.displayMessage)
-        assertEquals("请求失败：bad_response", ChatFailurePolicy.errorMessage("bad_response", null))
+        assertEquals(
+            "AI 这次没有返回内容，请重试；如果一直这样，请换一个模型或服务。",
+            withoutMessage.displayMessage,
+        )
+        assertEquals(
+            "AI 这次没有返回内容，请重试；如果一直这样，请换一个模型或服务。",
+            ChatFailurePolicy.errorMessage("bad_response", null),
+        )
     }
 
     @Test
     fun regenerateFailureMessage_usesSameErrorMessageHelper() {
-        assertEquals("回复长度必须在 1 到 8192 之间", ChatFailurePolicy.errorMessage("generation_budget_invalid", "回复长度必须在 1 到 8192 之间"))
-        assertEquals("请求失败：validation_error", ChatFailurePolicy.errorMessage("validation_error", ""))
+        assertEquals("单次回复最多多少字要填 1–8192。", ChatFailurePolicy.errorMessage("generation_budget_invalid", "回复长度必须在 1 到 8192 之间"))
+        assertEquals("填写的内容不符合要求，请检查后再试。", ChatFailurePolicy.errorMessage("validation_error", ""))
         assertTrue(ChatFailurePolicy.isValidationFailure("validation_error", 422))
     }
 
@@ -173,4 +197,16 @@ class ChatFailurePolicyTest {
             ChatFailurePolicy.regenerateGate(canWrite = true, isAssistant = true, isBusy = false, isRegenerating = false),
         )
     }
+    @Test
+    fun oldChatFallbackMessagesAreNormalizedToP1Wording() {
+        assertEquals(
+            ChatFailurePolicy.OUT_OF_CHARACTER_FALLBACK,
+            ChatFailurePolicy.planStreamError("out_of_character", "回复偏离角色，可长按重新生成").displayMessage,
+        )
+        assertEquals(
+            ChatFailurePolicy.ADULT_CONTENT_BLOCKED_FALLBACK,
+            ChatFailurePolicy.errorMessage("adult_content_blocked", "当前仅支持非深度内容，本次回复未采用，请调整话题后重试"),
+        )
+    }
+
 }

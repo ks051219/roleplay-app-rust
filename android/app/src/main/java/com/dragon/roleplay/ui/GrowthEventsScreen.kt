@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -39,12 +41,12 @@ fun GrowthEventsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
             is ApiResult.Success -> {
                 items.clear(); items.addAll(Models.growthEvents(r.body)); loaded = true
             }
-            is ApiResult.Failure -> { loaded = true; vm.show("${r.code}: ${r.message}") }
+            is ApiResult.Failure -> { loaded = true; vm.show("${userErrorText(r.code, r.message)}") }
         }
     }
     LaunchedEffect(cid) { reload() }
 
-    PageScaffold("成长事件", vm, nav, right = {
+    PageScaffold("发生过的重要事", vm, nav, right = {
         TextButton(onClick = { showEditor = true }) {
             Text("＋ 记录", color = Wx.Green, fontSize = 12.sp)
         }
@@ -58,7 +60,7 @@ fun GrowthEventsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 contentPadding = PaddingValues(bottom = 16.dp)) {
                 items(items, key = { it.id }) { event -> EventCard(event) }
                 if (items.isEmpty() && loaded) {
-                    item { Text("还没有成长事件，点右上角「＋ 记录」写一件。",
+                    item { Text("还没有记录重要的事，点右上角「＋ 记录」写一件。",
                         fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.padding(20.dp)) }
                 }
             }
@@ -70,7 +72,7 @@ fun GrowthEventsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
             scope.launch {
                 when (val r = vm.api.createGrowthEvent(cid, title, detail, kind, saveMemory)) {
                     is ApiResult.Success -> { showEditor = false; vm.show("事件已记录"); reload() }
-                    is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                    is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                 }
             }
         })
@@ -114,14 +116,14 @@ private fun EventEditorDialog(onDismiss: () -> Unit,
     var kind by remember { mutableStateOf("milestone") }
     var saveMemory by remember { mutableStateOf(true) }
     WxAlertDialog(onDismissRequest = onDismiss, containerColor = Color.White,
-        title = { Text("记录成长事件") },
+        title = { Text("记录重要的事") },
         text = {
             Column {
                 WxTextField(value = title, onValueChange = { title = it.take(120) },
                     label = { Text("发生了什么", fontSize = 12.sp) }, singleLine = true,
                     modifier = Modifier.widthIn(max = dialogInputWidth("发生了什么")))
                 WxTextField(value = detail, onValueChange = { detail = it.take(2000) },
-                    label = { Text("细节（可选）", fontSize = 12.sp) }, minLines = 2,
+                    label = { Text("补充说明（可选）", fontSize = 12.sp) }, minLines = 2,
                     modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
                 Text("类型", fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.padding(top = 10.dp))
                 Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 4.dp)) {

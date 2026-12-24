@@ -102,7 +102,7 @@ fun LogScreen(vm: AppViewModel, nav: NavHostController) {
     val entries = remember(lines) { parseLogEntries(lines) }
     val today = remember { SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date()) }
 
-    PageScaffold("诊断日志", vm, nav) { padding ->
+    PageScaffold("诊断日志（给技术人员看）", vm, nav) { padding ->
         Column(padding.fillMaxSize().padding(horizontal = 12.dp).padding(top = 8.dp, bottom = 10.dp)) {
             // 顶部白色圆角说明卡：绿色 i 图标 + 原说明文字
             Row(
@@ -118,7 +118,7 @@ fun LogScreen(vm: AppViewModel, nav: NavHostController) {
                 }
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    "日志先保存在应用内部（按天保存，旧日志不清空）；点「导出到下载」写到 下载/DSH-Go/。只记录诊断信息，不记录聊天正文与密钥。",
+                    "日志按天保存在应用里，旧日志不会自动清掉；点「导出到下载」会保存到 下载/DSH-Go/。只记录运行信息，不记录聊天内容和密码、密钥。",
                     fontSize = 10.5.sp, color = Wx.Sub, lineHeight = 15.sp,
                     modifier = Modifier.weight(1f),
                 )
@@ -148,7 +148,7 @@ fun LogScreen(vm: AppViewModel, nav: NavHostController) {
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                         border = BorderStroke(1.dp, Wx.Line),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = Wx.Green),
-                    ) { Text("测试写入", fontSize = 13.sp) }
+                    ) { Text("写入一条测试日志", fontSize = 13.sp) }
                     OutlinedButton(
                         onClick = {
                             clipboard.setText(AnnotatedString(lines.joinToString("\n")))
@@ -183,7 +183,7 @@ fun LogScreen(vm: AppViewModel, nav: NavHostController) {
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                         border = BorderStroke(1.dp, Wx.Danger.copy(alpha = 0.35f)),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = Wx.Danger),
-                    ) { Text("清空今日", fontSize = 13.sp) }
+                    ) { Text("清空今天的日志", fontSize = 13.sp) }
                 }
             }
             Spacer(Modifier.height(10.dp))

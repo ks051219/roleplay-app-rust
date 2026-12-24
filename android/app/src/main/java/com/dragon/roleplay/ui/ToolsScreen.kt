@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import android.content.Intent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -60,17 +62,23 @@ fun ToolsScreen(vm: AppViewModel, nav: NavHostController) {
             putExtra(Intent.EXTRA_TEXT, text)
         }
         runCatching { ctx.startActivity(Intent.createChooser(intent, label)) }
-            .onFailure { vm.show("没有可用的分享应用") }
+            .onFailure { vm.show("没有可以接收分享的应用") }
     }
 
     LaunchedEffect(Unit) {
         when (val r = vm.api.characters()) {
             is ApiResult.Success -> { chars = Models.characters(r.body); selectedChar = chars.firstOrNull() }
-            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
         }
-        when (val r = vm.api.groups()) {
-            is ApiResult.Success -> { groups = Models.groups(r.body); selectedGroup = groups.firstOrNull() }
-            else -> Unit
+        if (GroupFeature.enabled) {
+            when (val r = vm.api.groups()) {
+                is ApiResult.Success -> { groups = Models.groups(r.body); selectedGroup = groups.firstOrNull() }
+                else -> Unit
+            }
+        } else {
+            // 关闭态不请求群聊列表，隐藏导出区。
+            groups = emptyList()
+            selectedGroup = null
         }
     }
 
@@ -91,27 +99,27 @@ fun ToolsScreen(vm: AppViewModel, nav: NavHostController) {
                         scope.launch {
                             busy = true
                             when (val r = vm.api.exportCharacter(c.id, "markdown")) {
-                                is ApiResult.Success -> shareText("${c.name} 角色导出 Markdown", JSONObject(r.body).optString("content"))
-                                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                is ApiResult.Success -> shareText("导出「${c.name}」的文字档", JSONObject(r.body).optString("content"))
+                                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                             }
                             busy = false
                         }
-                    }) { Text("导出 Markdown") }
+                    }) { Text("导出为文字（Markdown，可阅读）") }
                     OutlinedButton(enabled = !busy && selectedChar != null, onClick = {
                         val c = selectedChar ?: return@OutlinedButton
                         scope.launch {
                             busy = true
                             when (val r = vm.api.exportCharacter(c.id, "json")) {
-                                is ApiResult.Success -> shareText("${c.name} 角色导出 JSON", JSONObject(r.body).optString("content"))
-                                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                is ApiResult.Success -> shareText("导出「${c.name}」的备份文件", JSONObject(r.body).optString("content"))
+                                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                             }
                             busy = false
                         }
-                    }) { Text("导出 JSON") }
+                    }) { Text("导出备份文件（JSON，可再导入）") }
                 }
             }
 
-            if (groups.isNotEmpty()) {
+            if (GroupFeature.enabled && groups.isNotEmpty()) {
                 SectionTitle("导出群聊")
                 Column(
                     Modifier.fillMaxWidth().background(Color.White, RoundedCornerShape(14.dp)).padding(12.dp),
@@ -157,32 +165,32 @@ fun ToolsScreen(vm: AppViewModel, nav: NavHostController) {
                             when (val r = vm.api.backup()) {
                                 is ApiResult.Success -> {
                                     backupText = r.body
-                                    shareText("小手机整机备份", r.body)
-                                    vm.show("备份已生成，可通过分享保存到文件或笔记")
+                                    shareText("备份这台手机上的全部数据", r.body)
+                                    vm.show("备份已生成，可以分享保存成文件，或存到笔记里")
                                 }
-                                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                             }
                             busy = false
                         }
                     }) { Text("生成并分享备份") }
                 }
-                Text("恢复说明：把备份 JSON 粘贴到下面，点合并恢复。已有的相同 ID 会保留，不会覆盖现有记录。",
+                Text("怎么恢复：把备份文件里的内容粘贴到下面，点“合并恢复”。已有的内容会保留，不会被覆盖；只会补上缺少的部分。",
                     fontSize = 10.5.sp, color = Wx.Sub, lineHeight = 15.sp, modifier = Modifier.padding(top = 6.dp))
                 WxTextField(
                     value = backupText, onValueChange = { backupText = it },
-                    placeholder = { Text("粘贴备份 JSON…") },
+                    placeholder = { Text("把备份内容粘贴到这里…") },
                     modifier = Modifier.fillMaxWidth().padding(top = 6.dp), maxLines = 5, minLines = 2,
                 )
                 OutlinedButton(enabled = !busy && backupText.isNotBlank(), onClick = {
                     scope.launch {
                         busy = true
                         when (val r = vm.api.restoreBackup(backupText.trim())) {
-                            is ApiResult.Success -> vm.show("恢复完成：已合并导入缺失数据")
-                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                            is ApiResult.Success -> vm.show("恢复完成：已补上缺少的内容")
+                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                         }
                         busy = false
                     }
-                }, modifier = Modifier.padding(top = 4.dp)) { Text("合并恢复备份") }
+                }, modifier = Modifier.padding(top = 4.dp)) { Text("合并恢复") }
             }
 
             SectionTitle("全局搜索")
@@ -193,7 +201,7 @@ fun ToolsScreen(vm: AppViewModel, nav: NavHostController) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     WxTextField(
                         value = query, onValueChange = { query = it.take(100) },
-                        placeholder = { Text("搜索聊天、日记、记忆、群聊、摘要…") },
+                        placeholder = { Text(if (GroupFeature.enabled) "搜索聊天、日记、记忆、群聊、前情提要…" else "搜索聊天、日记、记忆、前情提要…") },
                         singleLine = true, modifier = Modifier.weight(1f),
                     )
                     TextButton(enabled = !searchBusy && query.isNotBlank(), onClick = {
@@ -202,7 +210,7 @@ fun ToolsScreen(vm: AppViewModel, nav: NavHostController) {
                             when (val r = vm.api.globalSearch(query.trim(), searchKind, searchCharId, searchFrom.trim(), searchTo.trim())) {
                                 is ApiResult.Success -> {
                                     val arr = JSONObject(r.body).optJSONArray("items") ?: JSONArray()
-                                    results = (0 until arr.length()).mapNotNull { i ->
+                                    val parsed = (0 until arr.length()).mapNotNull { i ->
                                         val o = arr.optJSONObject(i) ?: return@mapNotNull null
                                         SearchItem(
                                             kind = o.optString("kind"),
@@ -217,16 +225,23 @@ fun ToolsScreen(vm: AppViewModel, nav: NavHostController) {
                                             chatKind = o.nullableString("chat_kind"),
                                         )
                                     }
+                                    results = filterVisibleSearchResults(parsed, { it.kind }, GroupFeature.enabled)
                                     searched = true
                                 }
-                                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                             }
                             searchBusy = false
                         }
-                    }) { Text(if (searchBusy) "搜索中" else "搜索", color = Wx.Green) }
+                    }) { Text(if (searchBusy) "正在搜索" else "搜索", color = Wx.Green) }
                 }
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("" to "全部", "message" to "聊天", "group_message" to "群聊", "diary" to "日记", "memory" to "记忆", "summary" to "摘要", "relation" to "关系").forEach { (v, l) ->
+                    visibleSearchKinds(
+                        listOf(
+                            "" to "全部", "message" to "聊天", "group_message" to "群聊",
+                            "diary" to "日记", "memory" to "记忆", "summary" to "前情提要", "relation" to "人物关系",
+                        ),
+                        GroupFeature.enabled,
+                    ).forEach { (v, l) ->
                         ToolChip(l, searchKind == v) { searchKind = v }
                     }
                 }
@@ -261,10 +276,11 @@ fun ToolsScreen(vm: AppViewModel, nav: NavHostController) {
                                 when (val target = messageOpenTarget(cid, item.id, item.chatId, item.chatKind)) {
                                     is MessageOpenTarget.Open -> nav.navigate(target.route)
                                     is MessageOpenTarget.LocateCurrent -> Unit
-                                    null -> vm.show("这条搜索结果缺少消息或角色信息")
+                                    null -> vm.show("这条搜索结果不完整，可能已被删除")
                                 }
                             }
-                            item.kind == "group_message" && item.groupId != null -> nav.navigate(Routes.groupChat(item.groupId))
+                            item.kind == "group_message" && GroupFeature.enabled && item.groupId != null ->
+                                nav.navigate(Routes.groupChat(item.groupId))
                             item.kind == "relation" && cid != null -> nav.navigate(Routes.relations(cid))
                             item.kind == "diary" && cid != null -> nav.navigate(Routes.diaries(cid))
                             item.kind == "summary" && cid != null -> nav.navigate(Routes.summaries(cid))
@@ -293,9 +309,9 @@ private fun kindLabel(kind: String): String = when (kind) {
     "message" -> "聊天"
     "diary" -> "日记"
     "memory" -> "记忆"
-    "summary" -> "摘要"
-    "group_message" -> "群聊"
-    "relation" -> "关系"
+    "summary" -> "前情提要"
+    "group_message" -> if (GroupFeature.enabled) "群聊" else "记录"
+    "relation" -> "人物关系"
     else -> kind
 }
 

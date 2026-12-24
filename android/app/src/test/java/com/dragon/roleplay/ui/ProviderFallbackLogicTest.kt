@@ -185,7 +185,7 @@ class ProviderFallbackLogicTest {
 
     @Test
     fun fallbackSummaryText_emptyShowsNoFallback_andNonEmptyShowsArrowOrder() {
-        assertEquals("无备用站", fallbackSummaryText(emptyList()))
-        assertEquals("备用：A → B", fallbackSummaryText(listOf("A", "B")))
+        assertEquals("无备用 AI 服务", fallbackSummaryText(emptyList()))
+        assertEquals("备用 AI 服务：A → B", fallbackSummaryText(listOf("A", "B")))
     }
 }

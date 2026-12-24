@@ -14,7 +14,7 @@ use std::env::var;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, SecondsFormat, Utc};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::params_from_iter;
 use serde_json::{json, Value};
@@ -32,6 +32,8 @@ const EXTRACT_SYSTEM_PROMPT: &str = r#"你是记忆抽取器。只从给定的�
 7. merge/supersede 必须给出 target_id（来自提供的相关记忆候选 id）；add 不要给 target_id。merge 只用于同一条记忆补充了新证据，合并后沿用原记忆的表述，content 照抄原记忆即可；如果新证据让内容有了变化或补充（例如角色的看法改变了），改用 supersede，并在 content 里写出更新后的完整表述，不要用 merge。
 8. 若与已有记忆冲突且并非更新，用 supersede 并置 conflict:true，不要覆盖。
 9. 单次最多 5 条 op；置信度低于 0.5 的 op 允许输出，但会被放入待审队列而非直接生效。
+10. 输入消息中的 created_at 是 UTC 原始时间，created_at_local 是转换后的设备本地时间（带时区）。若角色原话使用“昨天/三天前/明天”等相对时间，content 要按 created_at_local 换算成绝对日期，同时保留原话中的相对说法；没有时间基准时原样保留相对说法，禁止补造日期或数字。
+11. content 中的数字、日期、时间词必须来自 evidence.quote 或该轮角色原话；不得补造原文没有的数字、日期或时间。由相对时间推导绝对日期时，content 必须同时写出对应相对词和绝对日期。
 输出样例（只示范结构，内容必须来自输入证据）：
 {"ops":[{"op":"add","type":"cognition","content":"角色认为准时下班比讨好领导重要","keywords":["准时下班","工作边界"],"aliases":["不加班"],"evidence":{"quote":"我六点一到就走","turn_id":"turn_xxx"},"confidence":0.8,"importance":0.6,"perspective":"belief"}]}"#;
 
@@ -61,6 +63,378 @@ pub(crate) fn collect_assistant_evidence(map: &mut HashMap<String, String>, role
     true
 }
 fn env_i64(name: &str, default: i64) -> i64 { var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default) }
+
+fn is_num_char(c: char) -> bool { c.is_ascii_digit() || ('０'..='９').contains(&c) }
+fn norm_digit_char(c: char) -> char {
+    if ('０'..='９').contains(&c) { char::from_u32(c as u32 - '０' as u32 + '0' as u32).unwrap_or(c) } else { c }
+}
+fn parse_num_chars(chars: &[char]) -> i64 {
+    let mut n = 0i64;
+    for c in chars {
+        let d = norm_digit_char(*c).to_digit(10).unwrap_or(9) as i64;
+        n = n.saturating_mul(10).saturating_add(d);
+    }
+    n
+}
+
+#[derive(Clone)]
+struct DateLiteral { raw: String, year: Option<i32>, month: u32, day: u32, start: usize, end: usize }
+
+fn valid_date(year: i32, month: u32, day: u32) -> bool {
+    chrono::NaiveDate::from_ymd_opt(year, month, day).is_some()
+}
+
+/// 解析 content 中出现的 YYYY-MM-DD / YYYY/MM/DD / YYYY年M月D日；返回字符区间供字面量校验排除日期数字。
+fn extract_date_literals(s: &str) -> Vec<DateLiteral> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if !is_num_char(chars[i]) { i += 1; continue; }
+        let start = i;
+        let mut j = i;
+        while j < chars.len() && j < start + 4 && is_num_char(chars[j]) { j += 1; }
+        if j - start != 4 { i += 1; continue; }
+        let year = parse_num_chars(&chars[start..j]) as i32;
+        if j >= chars.len() { i += 1; continue; }
+        let sep = chars[j];
+        if !(sep == '-' || sep == '/' || sep == '年') { i += 1; continue; }
+        let mut k = j + 1;
+        let mstart = k;
+        while k < chars.len() && k - mstart < 2 && is_num_char(chars[k]) { k += 1; }
+        if k == mstart { i += 1; continue; }
+        let month = parse_num_chars(&chars[mstart..k]) as u32;
+        if k >= chars.len() { i += 1; continue; }
+        let sep2 = chars[k];
+        if !(sep2 == '-' || sep2 == '/' || sep2 == '月') { i += 1; continue; }
+        let mut d = k + 1;
+        let dstart = d;
+        while d < chars.len() && d - dstart < 2 && is_num_char(chars[d]) { d += 1; }
+        if d == dstart { i += 1; continue; }
+        let day = parse_num_chars(&chars[dstart..d]) as u32;
+        if sep == '年' {
+            if d < chars.len() && chars[d] == '日' { d += 1; }
+        }
+        if !(1..=12).contains(&month) || !(1..=31).contains(&day) || !valid_date(year, month, day) {
+            i += 1; continue;
+        }
+        out.push(DateLiteral { raw: chars[start..d].iter().collect(), year: Some(year), month, day, start, end: d });
+        i = d;
+    }
+    out
+}
+
+fn extract_digit_runs(s: &str, date_spans: &[(usize, usize)]) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if date_spans.iter().any(|(a, b)| i >= *a && i < *b) { i += 1; continue; }
+        if is_num_char(chars[i]) {
+            let mut run = String::new();
+            while i < chars.len() && is_num_char(chars[i]) && !date_spans.iter().any(|(a, b)| i >= *a && i < *b) {
+                run.push(norm_digit_char(chars[i])); i += 1;
+            }
+            if !run.is_empty() { out.push(run); }
+        } else { i += 1; }
+    }
+    out
+}
+
+fn extract_time_words(s: &str) -> Vec<String> {
+    const FIXED: &[&str] = &["今天","明天","昨天","前天","后天","大前天","今晚","昨晚","明晚","去年","今年","明年","上周","下周","本周","周一","周二","周三","周四","周五","周六","周日","星期天","星期一","星期二","星期三","星期四","星期五","星期六","星期日","早上","上午","中午","下午","傍晚","晚上","夜间","夜里","凌晨","半夜","深夜","清晨","周末"];
+    let mut out: Vec<String> = Vec::new();
+    for w in FIXED { if s.contains(*w) { out.push((*w).to_string()); } }
+    // 中文数字 + 时间单位（如 三天前、六点、半小时）；只做保守的相邻短语抽取。
+    let chars: Vec<char> = s.chars().collect();
+    let numerals = "零一二两三四五六七八九十百千万半";
+    let units = "点天日周月年岁次号晚时分秒";
+    let mut i = 0usize;
+    while i < chars.len() {
+        if numerals.contains(chars[i]) {
+            let start = i;
+            let mut j = i + 1;
+            while j < chars.len() && numerals.contains(chars[j]) { j += 1; }
+            if j < chars.len() && units.contains(chars[j]) {
+                let mut end = j + 1;
+                while end < chars.len() && "小时分钟秒钟".contains(chars[end]) { end += 1; }
+                let tok: String = chars[start..end].iter().collect();
+                if !out.contains(&tok) { out.push(tok); }
+                i = end; continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn parse_cn_num(s: &str) -> Option<i64> {
+    if s.is_empty() || s.contains('半') { return None; }
+    if s.chars().all(is_num_char) { return Some(parse_num_chars(&s.chars().collect::<Vec<_>>())); }
+    let mut total = 0i64; let mut current = 0i64;
+    for c in s.chars() {
+        let d = match c { '零' => 0, '一' => 1, '二' | '两' => 2, '三' => 3, '四' => 4, '五' => 5, '六' => 6, '七' => 7, '八' => 8, '九' => 9, _ => 0 };
+        match c {
+            '十' => { if current == 0 { current = 1; } total += current * 10; current = 0; }
+            '百' => { if current == 0 { current = 1; } total += current * 100; current = 0; }
+            '千' => { if current == 0 { current = 1; } total += current * 1000; current = 0; }
+            '万' => { if current == 0 { current = 1; } total = (total + current) * 10000; current = 0; }
+            _ => current = current * 10 + d,
+        }
+    }
+    Some(total + current)
+}
+
+/// 相对时间表达：norm 用于跨数字写法比较（如 三天前 == 3天前 == ３天前）；months/days 为带方向偏移。
+#[derive(Clone)]
+struct RelativeTimeExpr { norm: String, months: i64, days: i64 }
+
+fn relative_number_value(token: &str) -> Option<i64> {
+    if token.is_empty() { return None; }
+    if token.chars().all(is_num_char) {
+        return Some(parse_num_chars(&token.chars().collect::<Vec<_>>()));
+    }
+    parse_cn_num(token)
+}
+
+/// 提取固定相对词与“数字/中文数字 + 天/日/周/个月/月/年 + 前/后(含以前/以后) ”表达式。
+/// 固定词最长优先且禁止字符区间重叠，数字写法统一归一化。
+fn relative_time_expressions(source: &str) -> Vec<RelativeTimeExpr> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut occupied = vec![false; chars.len()];
+    let mut out: Vec<RelativeTimeExpr> = Vec::new();
+    for (word, days) in [("大前天", -3), ("前天", -2), ("昨天", -1), ("今天", 0), ("明天", 1), ("后天", 2)] {
+        let w: Vec<char> = word.chars().collect();
+        let mut i = 0usize;
+        while i + w.len() <= chars.len() {
+            let overlap = (i..i + w.len()).any(|k| occupied[k]);
+            if !overlap && chars[i..i + w.len()] == w[..] {
+                out.push(RelativeTimeExpr { norm: word.to_string(), months: 0, days });
+                for k in i..i + w.len() { occupied[k] = true; }
+                i += w.len();
+            } else { i += 1; }
+        }
+    }
+    let unit = |c: char| -> Option<(&'static str, i64, i64)> {
+        match c {
+            '天' | '日' => Some(("天", 0, 1)),
+            '周' => Some(("周", 0, 7)),
+            '月' => Some(("个月", 1, 0)),
+            '年' => Some(("年", 12, 0)),
+            _ => None,
+        }
+    };
+    for i in 0..chars.len() {
+        if occupied[i] { continue; }
+        let is_cn = "零一二两三四五六七八九十百千万半".contains(chars[i]);
+        let is_digit = is_num_char(chars[i]);
+        if !is_cn && !is_digit { continue; }
+        let start = i;
+        let mut j = i;
+        if is_cn {
+            while j < chars.len() && !occupied[j] && "零一二两三四五六七八九十百千万半".contains(chars[j]) { j += 1; }
+        } else {
+            while j < chars.len() && !occupied[j] && is_num_char(chars[j]) { j += 1; }
+        }
+        if j >= chars.len() { continue; }
+        let mut unit_end = j + 1;
+        let (unit_norm, unit_months, unit_days) = if chars[j] == '个' && j + 1 < chars.len() && chars[j + 1] == '月' {
+            unit_end = j + 2;
+            ("个月", 1i64, 0i64)
+        } else if let Some(u) = unit(chars[j]) {
+            u
+        } else { continue; };
+        if unit_end >= chars.len() { continue; }
+        let mut suffix_end = unit_end + 1;
+        let suffix = if chars[unit_end] == '前' { -1i64 }
+            else if chars[unit_end] == '后' { 1i64 }
+            else if chars[unit_end] == '以' && unit_end + 1 < chars.len() && (chars[unit_end + 1] == '前' || chars[unit_end + 1] == '后') {
+                suffix_end += 1;
+                if chars[unit_end + 1] == '前' { -1 } else { 1 }
+            } else { continue; };
+        let num_raw: String = chars[start..j].iter().collect();
+        // “半”不进入相对日期推导（parse_cn_num 对含半返回 None），避免把半月/半年/半天误算成整数天月年。
+        let Some(n) = relative_number_value(&num_raw) else { continue; };
+        if n <= 0 || n > 100000 { continue; }
+        let norm = format!("{n}{unit_norm}{}", if suffix < 0 { "前" } else { "后" });
+        out.push(RelativeTimeExpr {
+            norm,
+            months: suffix * unit_months * n,
+            days: suffix * unit_days * n,
+        });
+        for k in start..suffix_end.min(chars.len()) { occupied[k] = true; }
+        // 变量名仅用于标记区间，后续循环按 occupied 跳过。
+        let _ = suffix_end;
+    }
+    out
+}
+
+fn format_local_message_time(raw: &str) -> String {
+    match DateTime::parse_from_rfc3339(raw) {
+        Ok(dt) => dt.with_timezone(&chrono::Local).format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
+        Err(_) => raw.to_string(),
+    }
+}
+
+fn parse_anchor_local_date(ts: &str) -> Option<chrono::NaiveDate> {
+    DateTime::parse_from_rfc3339(ts).ok().map(|d| d.with_timezone(&chrono::Local).date_naive())
+        .or_else(|| chrono::NaiveDate::parse_from_str(ts.get(..10).unwrap_or(ts), "%Y-%m-%d").ok())
+}
+
+fn add_months_clamped(date: chrono::NaiveDate, months: i64) -> Option<chrono::NaiveDate> {
+    let total = date.year() as i64 * 12 + (date.month() as i64 - 1) + months;
+    let year = total.div_euclid(12) as i32;
+    let month = total.rem_euclid(12) as u32 + 1;
+    let first_next = if month == 12 {
+        chrono::NaiveDate::from_ymd_opt(year + 1, 1, 1)
+    } else {
+        chrono::NaiveDate::from_ymd_opt(year, month + 1, 1)
+    }?;
+    let max_day = (first_next - ChronoDuration::days(1)).day();
+    let day = date.day().min(max_day);
+    chrono::NaiveDate::from_ymd_opt(year, month, day)
+}
+
+/// content 中的绝对日期若不是直接来自原文，则返回能推导出它的相对原词（归一化后，如“3天前”）。
+fn matching_relative_terms_for_date(date: &DateLiteral, sources: &str, turn_time: Option<&str>) -> Vec<String> {
+    let Some(ts) = turn_time else { return Vec::new(); };
+    let Some(base) = parse_anchor_local_date(ts) else { return Vec::new(); };
+    let mut out = Vec::new();
+    for expr in relative_time_expressions(sources) {
+        let target = if expr.months != 0 {
+            add_months_clamped(base, expr.months).map(|d| d + ChronoDuration::days(expr.days))
+        } else {
+            Some(base + ChronoDuration::days(expr.days))
+        };
+        if let Some(target) = target {
+            if let Some(y) = date.year {
+                if y == target.year() && date.month == target.month() as u32 && date.day == target.day() as u32 && !out.contains(&expr.norm) {
+                    out.push(expr.norm);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 保守抽取独立数量用法的中文数字（无单位）：只接受中文数字后为句末/标点，且前文为数量触发词（有/共/剩/买…）；
+/// 三思、三心二意等后接动词/成语字的情形不抽取，避免普通词误判。
+fn extract_standalone_cn_numbers(s: &str, skip_spans: &[(usize, usize)]) -> Vec<(String, String)> {
+    const TRIGGERS: &str = "有共总剩留含加等差比多少第得占买养吃喝看去来睡学读写说玩用存花赚欠带拿放发收做打跑走住活爱怕想数到过成为是";
+    let chars: Vec<char> = s.chars().collect();
+    let boundary = |c: char| c.is_whitespace() || "，。！？、；：,.!?;:()（）[]【】\"'“”‘’".contains(c);
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if skip_spans.iter().any(|(a, b)| i >= *a && i < *b) || !"零一二两三四五六七八九十百千万半".contains(chars[i]) {
+            i += 1; continue;
+        }
+        let start = i;
+        let mut j = i + 1;
+        while j < chars.len() && "零一二两三四五六七八九十百千万半".contains(chars[j]) { j += 1; }
+        let at_boundary = j >= chars.len() || boundary(chars[j]);
+        let prev_trigger = start > 0 && TRIGGERS.contains(chars[start - 1]);
+        if at_boundary && prev_trigger {
+            let raw: String = chars[start..j].iter().collect();
+            if let Some(n) = parse_cn_num(&raw) {
+                out.push((raw, n.to_string()));
+            }
+            i = j; continue;
+        }
+        i = j;
+    }
+    out
+}
+
+/// 提取“数字/中文数字 + 量词/时间单位”token，并归一化为阿拉伯数字+单位。
+fn extract_quantity_tokens(s: &str, skip_spans: &[(usize, usize)]) -> Vec<(String, String)> {
+    const SUFFIX: &str = "只个本件条张杯碗次岁天日周月年点时分秒号元块米斤台辆朵棵颗位名份句声步层楼页场回遍倍";
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if skip_spans.iter().any(|(a, b)| i >= *a && i < *b) { i += 1; continue; }
+        let is_cn = "零一二两三四五六七八九十百千万半".contains(chars[i]);
+        let is_digit = is_num_char(chars[i]);
+        if !is_cn && !is_digit { i += 1; continue; }
+        let start = i;
+        let mut j = i;
+        if is_cn {
+            while j < chars.len() && !skip_spans.iter().any(|(a, b)| j >= *a && j < *b) && "零一二两三四五六七八九十百千万半".contains(chars[j]) { j += 1; }
+        } else {
+            while j < chars.len() && !skip_spans.iter().any(|(a, b)| j >= *a && j < *b) && is_num_char(chars[j]) { j += 1; }
+        }
+        if j >= chars.len() { i = j.max(start + 1); continue; }
+        let mut end = j + 1;
+        let extra_hour = chars[j] == '小' && j + 1 < chars.len() && chars[j + 1] == '时';
+        if !SUFFIX.contains(chars[j]) && !extra_hour { i = j.max(start + 1); continue; }
+        if extra_hour { end += 1; }
+        let num_raw: String = chars[start..j].iter().collect();
+        let value_text = if num_raw.contains('半') {
+            // 半单位单独规范为“半”，绝不与数字 0（或历史误值 5）混用；半小时/半个月等保留半字写法。
+            "半".to_string()
+        } else if is_cn {
+            match parse_cn_num(&num_raw) {
+                Some(n) => n.to_string(),
+                None => num_raw.clone(),
+            }
+        } else {
+            parse_num_chars(&chars[start..j]).to_string()
+        };
+        let suffix: String = chars[j..end].iter().collect();
+        let raw: String = chars[start..end].iter().collect();
+        out.push((raw, format!("{value_text}{suffix}")));
+        i = end;
+    }
+    // 无单位的中文数字保守单独校验（如“她有三”）；带单位数量已在上方覆盖。
+    out.extend(extract_standalone_cn_numbers(s, skip_spans));
+    out
+}
+
+/// 校验 content 中的数字/日期/时间词：必须出自 evidence.quote 或角色原话；有真实时间基准时允许绝对日期由相对原话推导，
+/// 但 content 必须同时保留等价的相对说法（三写法归一化，如“三天前（...）”“3天前（...）”“３天前（...）”）。
+fn content_literals_grounded(content: &str, quote: &str, original: &str, turn_time: Option<&str>) -> bool {
+    let sources = format!("{quote}\n{original}");
+    let content_dates = extract_date_literals(content);
+    let source_dates = extract_date_literals(&sources);
+    let spans: Vec<(usize, usize)> = content_dates.iter().map(|d| (d.start, d.end)).collect();
+    let content_relative = relative_time_expressions(content);
+    for d in &content_dates {
+        let direct = sources.contains(&d.raw) || source_dates.iter().any(|s| s.year == d.year && s.month == d.month && s.day == d.day);
+        if direct { continue; }
+        let terms = matching_relative_terms_for_date(d, &sources, turn_time);
+        if terms.is_empty() || !content_relative.iter().any(|e| terms.contains(&e.norm)) { return false; }
+    }
+    let source_digit_runs = extract_digit_runs(&sources, &[]);
+    let source_quantities: Vec<String> = extract_quantity_tokens(&sources, &[]).into_iter().map(|(_, n)| n).collect();
+    let content_quantities = extract_quantity_tokens(content, &spans);
+    for run in extract_digit_runs(content, &spans) {
+        let quantity_match = content_quantities.iter().any(|(_, norm)| {
+            norm.starts_with(&run) && norm.chars().nth(run.chars().count()).map(|c| !is_num_char(c)).unwrap_or(true)
+                && source_quantities.iter().any(|x| x == norm)
+        });
+        if !source_digit_runs.iter().any(|x| x == &run) && !quantity_match
+            && !source_quantities.iter().any(|x| x == &run) { return false; }
+    }
+    for (raw, norm) in content_quantities {
+        let standalone_digit_match = norm.chars().all(is_num_char) && source_digit_runs.iter().any(|x| x == &norm);
+        if sources.contains(&raw) || source_quantities.iter().any(|x| x == &norm) || standalone_digit_match { continue; }
+        return false;
+    }
+    // 固定时间词与中文数字时间词：中文/阿拉伯/全角数字按归一化结果比较（如 三点 ↔ 3点）。
+    let source_time_words = extract_time_words(&sources);
+    let source_time_norms: Vec<String> = source_time_words.iter().map(|w| {
+        extract_quantity_tokens(w, &[]).into_iter().map(|(_, n)| n).next().unwrap_or_else(|| w.clone())
+    }).collect();
+    for w in extract_time_words(content) {
+        if sources.contains(&w) { continue; }
+        let norm = extract_quantity_tokens(&w, &[]).into_iter().map(|(_, n)| n).next().unwrap_or_else(|| w.clone());
+        if source_time_norms.iter().any(|x| x == &norm) || source_quantities.iter().any(|x| x == &norm) { continue; }
+        return false;
+    }
+    true
+}
+
 fn env_f64(name: &str, default: f64) -> f64 { var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default) }
 fn load_generic_words() -> HashSet<String> {
     let path = var("EXTRACT_STOPWORDS").unwrap_or_else(|_| "config/extract_stopwords.json".to_string());
@@ -436,22 +810,28 @@ fn parse_json_object(text: &str, required_array_key: &str) -> Option<Value> {
 async fn process_memory_extract(db_path: &PathBuf, job: &JobRow) -> Result<Value, WorkError> {
     let turn_ids: Vec<String> = job.payload.get("turn_ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
     if turn_ids.is_empty() { return Err(WorkError::Fatal("extract_no_turns".into())); }
-    let (messages_json, turn_messages, candidates, world_summary) = {
+    let (messages_json, turn_messages, turn_times, candidates, world_summary) = {
         let conn = open_conn(db_path).map_err(|_| WorkError::Fatal("internal_error".into()))?;
         let mut messages = Vec::new();
         let mut turn_messages: HashMap<String, String> = HashMap::new();
+        let mut turn_times: HashMap<String, Vec<(String, String)>> = HashMap::new();
         let placeholders = vec!["?"; turn_ids.len()].join(",");
-        let sql = format!("SELECT role, content, turn_id FROM messages WHERE character_id=? AND turn_id IN ({placeholders}) ORDER BY created_at ASC, id ASC");
+        let sql = format!("SELECT role, content, turn_id, COALESCE(created_at,'') FROM messages WHERE character_id=? AND turn_id IN ({placeholders}) ORDER BY created_at ASC, id ASC");
         let mut stmt = conn.prepare(&sql).map_err(|_| WorkError::Fatal("input_build_error".into()))?;
         let mut p: Vec<SqlValue> = vec![SqlValue::Text(job.character_id.clone())];
         p.extend(turn_ids.iter().cloned().map(SqlValue::Text));
-        let rows = stmt.query_map(params_from_iter(p.iter()), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).map_err(|_| WorkError::Fatal("input_build_error".into()))?;
+        let rows = stmt.query_map(params_from_iter(p.iter()), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))).map_err(|_| WorkError::Fatal("input_build_error".into()))?;
         for row in rows.flatten() {
-            let (role, content, tid) = row;
+            let (role, content, tid, created_at) = row;
             // C7：输入给模型的消息保留完整对话，但证据库只收集角色（assistant）的发言。
             // 用户消息无论包含什么内容都不会进入 turn_messages，后续 apply 校验必然拒绝。
             let _ = collect_assistant_evidence(&mut turn_messages, &role, &content, &tid);
-            messages.push(json!({"role": role, "content": content, "turn_id": tid}));
+            let created_at_local = format_local_message_time(&created_at);
+            if role == "assistant" && !created_at.trim().is_empty() {
+                // 同轮可能有多个 assistant 版本：保留每条原话与其本地时间，校验时按 quote 匹配版本时间。
+                turn_times.entry(tid.clone()).or_default().push((content.clone(), created_at_local.clone()));
+            }
+            messages.push(json!({"role": role, "content": content, "turn_id": tid, "created_at": created_at, "created_at_local": created_at_local}));
         }
         let mut candidates = Vec::new();
         if let Ok(mut cstmt) = conn.prepare("SELECT id,type,content,keywords,status,importance FROM v_memories_active WHERE character_id=? ORDER BY importance DESC, created_at DESC LIMIT 40") {
@@ -467,7 +847,7 @@ async fn process_memory_extract(db_path: &PathBuf, job: &JobRow) -> Result<Value
                 for c in wrows.flatten() { if world.chars().count() + c.chars().count() > 1600 { break; } if !world.is_empty() { world.push('\n'); } world.push_str(&c); }
             }
         }
-        (messages, turn_messages, candidates, world)
+        (messages, turn_messages, turn_times, candidates, world)
     };
     let input = json!({"turn_ids": turn_ids, "messages": messages_json, "memory_candidates": candidates, "world_summary_readonly": world_summary});
     let mut messages = vec![
@@ -503,7 +883,7 @@ async fn process_memory_extract(db_path: &PathBuf, job: &JobRow) -> Result<Value
     let Some(parsed) = parsed else { return Err(WorkError::Retry("extract_parse_error".into())); };
 
     let mut conn = open_conn(db_path).map_err(|_| WorkError::Fatal("internal_error".into()))?;
-    let applied = apply_memory_extract_ops(&mut conn, &job.character_id, job.chat_id.as_deref(), &parsed, &turn_ids, &turn_messages)?;
+    let applied = apply_memory_extract_ops(&mut conn, &job.character_id, job.chat_id.as_deref(), &parsed, &turn_ids, &turn_messages, &turn_times)?;
     let mut out = job.payload.clone();
     out["ops"] = applied.ops;
     out["review"] = json!(applied.review);
@@ -533,6 +913,8 @@ fn apply_memory_extract_ops(
     turn_ids: &[String],
     // C7：只包含角色（assistant）发言的证据库；用户消息不得作为证据。
     turn_messages: &HashMap<String, String>,
+    // 每轮角色消息版本 -> (assistant 原话, 本地时间 created_at_local)，用于按 quote 匹配版本时间并推导绝对日期。
+    turn_times: &HashMap<String, Vec<(String, String)>>,
 ) -> Result<AppliedMemoryOps, WorkError> {
     let tx = conn.transaction().map_err(|_| WorkError::Fatal("internal_error".into()))?;
     let mut review: Vec<Value> = Vec::new();
@@ -579,6 +961,14 @@ fn apply_memory_extract_ops(
         if !turn_ids.contains(&turn_id) { reject("turn_id_not_in_batch", &mut review, &mut rejected); continue; }
         let Some(original) = turn_messages.get(&turn_id) else { reject("turn_id_not_in_batch", &mut review, &mut rejected); continue; };
         if quote.is_empty() || !original.contains(&quote) { reject("evidence_not_grounded", &mut review, &mut rejected); continue; }
+        // 同轮多个 assistant 版本：优先找包含 quote 的版本时间，找不到才回退该轮最后一条。
+        let turn_time = turn_times.get(&turn_id).and_then(|versions| {
+            versions.iter().find(|(text, _)| text.contains(&quote)).map(|(_, t)| t.as_str())
+                .or_else(|| versions.last().map(|(_, t)| t.as_str()))
+        });
+        if !content_literals_grounded(&content, &quote, original, turn_time) {
+            reject("literal_not_grounded", &mut review, &mut rejected); continue;
+        }
         if conf < 0.5 {
             pending += 1;
             review.push(json!({"index": index, "status": "pending", "reason": "low_confidence", "op": raw, "memory_id": null, "conflict": null}));
@@ -1482,7 +1872,18 @@ mod tests {
         turn_ids: &[String],
         turn_messages: &HashMap<String, String>,
     ) -> AppliedMemoryOps {
-        match apply_memory_extract_ops(conn, "c1", Some("ch1"), parsed, turn_ids, turn_messages) {
+        let turn_times: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        apply_ok_with_times(conn, parsed, turn_ids, turn_messages, &turn_times)
+    }
+
+    fn apply_ok_with_times(
+        conn: &mut Connection,
+        parsed: &Value,
+        turn_ids: &[String],
+        turn_messages: &HashMap<String, String>,
+        turn_times: &HashMap<String, Vec<(String, String)>>,
+    ) -> AppliedMemoryOps {
+        match apply_memory_extract_ops(conn, "c1", Some("ch1"), parsed, turn_ids, turn_messages, turn_times) {
             Ok(value) => value,
             Err(_) => panic!("apply_memory_extract_ops returned an error"),
         }
@@ -3357,4 +3758,375 @@ mod tests {
         assert_eq!(persona_perspective_weight(Some("hearsay")), 0.6);
         assert_eq!(persona_perspective_weight(Some("other")), 1.0);
     }
+    #[test]
+    fn fabricated_numbers_are_rejected_as_literal_not_grounded() {
+        let (db, stopwords) = setup_apply_db();
+        let (_lock, mut env) = EnvGuard::lock();
+        env.set("EXTRACT_STOPWORDS", stopwords.to_str().unwrap());
+        let mut conn = db.conn();
+        let turn_ids = vec!["turn_1".to_string()];
+        let mut turn_messages = HashMap::new();
+        turn_messages.insert("turn_1".to_string(), "我每天喝水".to_string());
+        let parsed = json!({"ops": [
+            {"op":"add","type":"experience","content":"她每天喝8杯水","keywords":["喝水","习惯"],"aliases":[],"evidence":{"quote":"我每天喝水","turn_id":"turn_1"},"confidence":0.9,"importance":0.6}
+        ]});
+        let applied = apply_ok(&mut conn, &parsed, &turn_ids, &turn_messages);
+        assert_eq!(applied.accepted, 0);
+        assert_eq!(applied.rejected, 1);
+        assert_eq!(applied.review[0]["status"].as_str(), Some("rejected"));
+        assert_eq!(applied.review[0]["reason"].as_str(), Some("literal_not_grounded"));
+    }
+
+    #[test]
+    fn derivable_absolute_date_passes_with_turn_time_anchor() {
+        let (db, stopwords) = setup_apply_db();
+        let (_lock, mut env) = EnvGuard::lock();
+        env.set("EXTRACT_STOPWORDS", stopwords.to_str().unwrap());
+        let mut conn = db.conn();
+        let turn_ids = vec!["turn_1".to_string()];
+        let mut turn_messages = HashMap::new();
+        turn_messages.insert("turn_1".to_string(), "我昨天去了公园".to_string());
+        let raw_time = "2026-12-23T12:00:00Z";
+        let local_time = format_local_message_time(raw_time);
+        let base_date = parse_anchor_local_date(&local_time).unwrap();
+        let yesterday = (base_date - ChronoDuration::days(1)).format("%Y-%m-%d").to_string();
+        let mut turn_times: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        turn_times.insert("turn_1".to_string(), vec![("我昨天去了公园".to_string(), local_time)]);
+        let parsed = json!({"ops": [
+            {"op":"add","type":"experience","content":format!("她昨天（{yesterday}）去了公园"),"keywords":["昨天","公园"],"aliases":[],"evidence":{"quote":"我昨天去了公园","turn_id":"turn_1"},"confidence":0.9,"importance":0.6},
+            {"op":"add","type":"experience","content":format!("她{yesterday}去了公园"),"keywords":["公园","日期"],"aliases":[],"evidence":{"quote":"我昨天去了公园","turn_id":"turn_1"},"confidence":0.9,"importance":0.6}
+        ]});
+        let applied = apply_ok_with_times(&mut conn, &parsed, &turn_ids, &turn_messages, &turn_times);
+        assert_eq!(applied.accepted, 1, "有消息时间基准时，保留“昨天”并写绝对日期应通过: {:?}", applied.review);
+        assert_eq!(applied.rejected, 1);
+        assert_eq!(applied.review[1]["reason"].as_str(), Some("literal_not_grounded"), "只写绝对日期而丢掉相对原话应拒收");
+    }
+
+    #[test]
+    fn no_time_anchor_keeps_relative_phrase_and_rejects_invented_date() {
+        let (db, stopwords) = setup_apply_db();
+        let (_lock, mut env) = EnvGuard::lock();
+        env.set("EXTRACT_STOPWORDS", stopwords.to_str().unwrap());
+        let mut conn = db.conn();
+        let turn_ids = vec!["turn_1".to_string()];
+        let mut turn_messages = HashMap::new();
+        turn_messages.insert("turn_1".to_string(), "我昨天去了公园".to_string());
+        let parsed = json!({"ops": [
+            {"op":"add","type":"experience","content":"她昨天去了公园","keywords":["昨天","公园"],"aliases":[],"evidence":{"quote":"我昨天去了公园","turn_id":"turn_1"},"confidence":0.9,"importance":0.6},
+            {"op":"add","type":"experience","content":"她2026-12-22去了公园","keywords":["公园","日期"],"aliases":[],"evidence":{"quote":"我昨天去了公园","turn_id":"turn_1"},"confidence":0.9,"importance":0.6}
+        ]});
+        let applied = apply_ok(&mut conn, &parsed, &turn_ids, &turn_messages);
+        assert_eq!(applied.accepted, 1, "无时间锚点时原样保留“昨天”可通过: {:?}", applied.review);
+        assert_eq!(applied.rejected, 1);
+        assert_eq!(applied.review[1]["reason"].as_str(), Some("literal_not_grounded"), "无时间锚点不得补造绝对日期");
+    }
+
+    #[test]
+    fn normal_extraction_without_literals_still_passes() {
+        let (db, stopwords) = setup_apply_db();
+        let (_lock, mut env) = EnvGuard::lock();
+        env.set("EXTRACT_STOPWORDS", stopwords.to_str().unwrap());
+        let mut conn = db.conn();
+        let turn_ids = vec!["turn_1".to_string()];
+        let mut turn_messages = HashMap::new();
+        turn_messages.insert("turn_1".to_string(), "我喜欢雨天散步".to_string());
+        let parsed = json!({"ops": [
+            {"op":"add","type":"cognition","content":"她喜欢雨天散步","keywords":["雨天","散步"],"aliases":[],"evidence":{"quote":"我喜欢雨天散步","turn_id":"turn_1"},"confidence":0.9,"importance":0.6}
+        ]});
+        let applied = apply_ok(&mut conn, &parsed, &turn_ids, &turn_messages);
+        assert_eq!(applied.accepted, 1);
+        assert_eq!(applied.rejected, 0);
+    }
+
+
+    #[test]
+    fn day_before_yesterday_uses_longest_relative_term_only() {
+        let (db, stopwords) = setup_apply_db();
+        let (_lock, mut env) = EnvGuard::lock();
+        env.set("EXTRACT_STOPWORDS", stopwords.to_str().unwrap());
+        let mut conn = db.conn();
+        let turn_ids = vec!["turn_1".to_string()];
+        let mut turn_messages = HashMap::new();
+        turn_messages.insert("turn_1".to_string(), "我大前天去了公园".to_string());
+        let raw_time = "2026-12-23T12:00:00Z";
+        let local_time = format_local_message_time(raw_time);
+        let base = parse_anchor_local_date(&local_time).unwrap();
+        let d3 = (base - ChronoDuration::days(3)).format("%Y-%m-%d").to_string();
+        let d2 = (base - ChronoDuration::days(2)).format("%Y-%m-%d").to_string();
+        let mut turn_times: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        turn_times.insert("turn_1".to_string(), vec![("我大前天去了公园".to_string(), local_time)]);
+        let parsed = json!({"ops": [
+            {"op":"add","type":"experience","content":format!("她大前天（{d3}）去了公园"),"keywords":["大前天","公园"],"aliases":[],"evidence":{"quote":"我大前天去了公园","turn_id":"turn_1"},"confidence":0.9,"importance":0.6},
+            {"op":"add","type":"experience","content":format!("她大前天（{d2}）去了公园"),"keywords":["前天","公园"],"aliases":[],"evidence":{"quote":"我大前天去了公园","turn_id":"turn_1"},"confidence":0.9,"importance":0.6}
+        ]});
+        let applied = apply_ok_with_times(&mut conn, &parsed, &turn_ids, &turn_messages, &turn_times);
+        assert_eq!(applied.accepted, 1, "大前天应按 -3 天推导: {:?}", applied.review);
+        assert_eq!(applied.rejected, 1);
+        assert_eq!(applied.review[1]["reason"].as_str(), Some("literal_not_grounded"), "不得把大前天误匹配成前天 -2 天");
+    }
+
+    #[test]
+    fn chinese_quantity_not_in_source_is_rejected_and_normalized_match_passes() {
+        let (db, stopwords) = setup_apply_db();
+        let (_lock, mut env) = EnvGuard::lock();
+        env.set("EXTRACT_STOPWORDS", stopwords.to_str().unwrap());
+        let mut conn = db.conn();
+        let turn_ids = vec!["turn_1".to_string()];
+        let mut turn_messages = HashMap::new();
+        turn_messages.insert("turn_1".to_string(), "我每天看着猫".to_string());
+        let parsed = json!({"ops": [
+            {"op":"add","type":"experience","content":"她养了三只猫","keywords":["养猫","数量"],"aliases":[],"evidence":{"quote":"我每天看着猫","turn_id":"turn_1"},"confidence":0.9,"importance":0.6}
+        ]});
+        let applied = apply_ok(&mut conn, &parsed, &turn_ids, &turn_messages);
+        assert_eq!(applied.accepted, 0);
+        assert_eq!(applied.review[0]["reason"].as_str(), Some("literal_not_grounded"), "源话没有的“三只”必须拒收");
+
+        // 规范化：源码“三只猫”与抽取“3只猫”视为同一数量事实。
+        let mut turn_messages2 = HashMap::new();
+        turn_messages2.insert("turn_2".to_string(), "我养了三只猫".to_string());
+        let parsed2 = json!({"ops": [
+            {"op":"add","type":"experience","content":"她养了3只猫","keywords":["养猫","数量"],"aliases":[],"evidence":{"quote":"我养了三只猫","turn_id":"turn_2"},"confidence":0.9,"importance":0.6}
+        ]});
+        let applied2 = apply_ok(&mut conn, &parsed2, &vec!["turn_2".to_string()], &turn_messages2);
+        assert_eq!(applied2.accepted, 1, "中文/阿拉伯数量规范化匹配应通过: {:?}", applied2.review);
+    }
+
+    #[test]
+    fn fullwidth_dates_and_numbers_are_normalized_and_grounded() {
+        let (db, stopwords) = setup_apply_db();
+        let (_lock, mut env) = EnvGuard::lock();
+        env.set("EXTRACT_STOPWORDS", stopwords.to_str().unwrap());
+        let mut conn = db.conn();
+        let turn_ids = vec!["turn_1".to_string()];
+        let mut turn_messages = HashMap::new();
+        turn_messages.insert("turn_1".to_string(), "我2026年１２月２２日去了公园，喝了3杯水".to_string());
+        let parsed = json!({"ops": [
+            {"op":"add","type":"experience","content":"她2026年12月22日去了公园，喝了３杯水","keywords":["公园","喝水"],"aliases":[],"evidence":{"quote":"我2026年１２月２２日去了公园，喝了3杯水","turn_id":"turn_1"},"confidence":0.9,"importance":0.6}
+        ]});
+        let applied = apply_ok(&mut conn, &parsed, &turn_ids, &turn_messages);
+        assert_eq!(applied.accepted, 1, "全角日期与全角数字应归一化匹配: {:?}", applied.review);
+    }
+
+    #[test]
+    fn cross_midnight_uses_same_local_time_basis_as_model_input() {
+        let (db, stopwords) = setup_apply_db();
+        let (_lock, mut env) = EnvGuard::lock();
+        env.set("EXTRACT_STOPWORDS", stopwords.to_str().unwrap());
+        let mut conn = db.conn();
+        let turn_ids = vec!["turn_1".to_string()];
+        let mut turn_messages = HashMap::new();
+        turn_messages.insert("turn_1".to_string(), "我昨天回来了".to_string());
+        let raw_time = "2026-12-23T23:30:00-05:00";
+        let local_time = format_local_message_time(raw_time);
+        let base = parse_anchor_local_date(&local_time).unwrap();
+        let yesterday = (base - ChronoDuration::days(1)).format("%Y-%m-%d").to_string();
+        let mut turn_times: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        turn_times.insert("turn_1".to_string(), vec![("我昨天回来了".to_string(), local_time)]);
+        let parsed = json!({"ops": [
+            {"op":"add","type":"experience","content":format!("她昨天（{yesterday}）回来了"),"keywords":["昨天","回来"],"aliases":[],"evidence":{"quote":"我昨天回来了","turn_id":"turn_1"},"confidence":0.9,"importance":0.6}
+        ]});
+        let applied = apply_ok_with_times(&mut conn, &parsed, &turn_ids, &turn_messages, &turn_times);
+        assert_eq!(applied.accepted, 1, "跨午夜时应与模型使用同一本地时间口径: {:?}", applied.review);
+    }
+
+    #[test]
+    fn multiple_assistant_versions_use_quote_matching_time() {
+        let (db, stopwords) = setup_apply_db();
+        let (_lock, mut env) = EnvGuard::lock();
+        env.set("EXTRACT_STOPWORDS", stopwords.to_str().unwrap());
+        let mut conn = db.conn();
+        let first_time = format_local_message_time("2026-12-23T12:00:00Z");
+        let second_time = format_local_message_time("2026-12-20T12:00:00Z");
+        let second_base = parse_anchor_local_date(&second_time).unwrap();
+        // 两条版本时间不同：“前天”必须按包含该 quote 的第二条版本时间推导。
+        let expected = (second_base - ChronoDuration::days(2)).format("%Y-%m-%d").to_string();
+        let mut turn_messages = HashMap::new();
+        turn_messages.insert("turn_1".to_string(), "我昨天去了公园\n我前天去了商店\n".to_string());
+        let mut turn_times: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        turn_times.insert("turn_1".to_string(), vec![
+            ("我昨天去了公园".to_string(), first_time.clone()),
+            ("我前天去了商店".to_string(), second_time.clone()),
+        ]);
+        let parsed = json!({"ops": [
+            {"op":"add","type":"experience","content":format!("她前天（{expected}）去了商店"),"keywords":["前天","商店"],"aliases":[],"evidence":{"quote":"我前天去了商店","turn_id":"turn_1"},"confidence":0.9,"importance":0.6}
+        ]});
+        let applied = apply_ok_with_times(&mut conn, &parsed, &vec!["turn_1".to_string()], &turn_messages, &turn_times);
+        assert_eq!(applied.accepted, 1, "应按 quote 匹配第二个 assistant 版本的时间: {:?}", applied.review);
+    }
+
+
+    #[test]
+    fn time_words_normalize_chinese_and_arabic_numbers() {
+        let (db, stopwords) = setup_apply_db();
+        let (_lock, mut env) = EnvGuard::lock();
+        env.set("EXTRACT_STOPWORDS", stopwords.to_str().unwrap());
+        let mut conn = db.conn();
+        let turn_ids = vec!["turn_1".to_string()];
+        let mut turn_messages = HashMap::new();
+        turn_messages.insert("turn_1".to_string(), "我3点起床".to_string());
+        let parsed = json!({"ops": [
+            {"op":"add","type":"experience","content":"她三点起床","keywords":["起床","时间"],"aliases":[],"evidence":{"quote":"我3点起床","turn_id":"turn_1"},"confidence":0.9,"importance":0.6}
+        ]});
+        let applied = apply_ok(&mut conn, &parsed, &turn_ids, &turn_messages);
+        assert_eq!(applied.accepted, 1, "content 中文三点应对应源话 3点: {:?}", applied.review);
+    }
+
+    #[test]
+    fn relative_dates_normalize_chinese_arabic_and_fullwidth_numbers() {
+        let (db, stopwords) = setup_apply_db();
+        let (_lock, mut env) = EnvGuard::lock();
+        env.set("EXTRACT_STOPWORDS", stopwords.to_str().unwrap());
+        let mut conn = db.conn();
+        let raw_time = "2026-12-23T12:00:00Z";
+        let local_time = format_local_message_time(raw_time);
+        let base = parse_anchor_local_date(&local_time).unwrap();
+        let target = (base - ChronoDuration::days(3)).format("%Y-%m-%d").to_string();
+        // 中文“三天前”对阿拉伯“3天前”。
+        let mut turn_messages = HashMap::new();
+        turn_messages.insert("turn_1".to_string(), "我3天前去了公园".to_string());
+        let mut turn_times: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        turn_times.insert("turn_1".to_string(), vec![("我3天前去了公园".to_string(), local_time.clone())]);
+        let parsed = json!({"ops": [
+            {"op":"add","type":"experience","content":format!("她三天前（{target}）去了公园"),"keywords":["三天前","公园"],"aliases":[],"evidence":{"quote":"我3天前去了公园","turn_id":"turn_1"},"confidence":0.9,"importance":0.6}
+        ]});
+        let applied = apply_ok_with_times(&mut conn, &parsed, &vec!["turn_1".to_string()], &turn_messages, &turn_times);
+        assert_eq!(applied.accepted, 1, "中文三天前应对应源话 3天前: {:?}", applied.review);
+        // 阿拉伯“3天前”对全角“３天前”。
+        let mut turn_messages2 = HashMap::new();
+        turn_messages2.insert("turn_2".to_string(), "我３天前去了商店".to_string());
+        let mut turn_times2: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        turn_times2.insert("turn_2".to_string(), vec![("我３天前去了商店".to_string(), local_time)]);
+        let parsed2 = json!({"ops": [
+            {"op":"add","type":"experience","content":format!("她3天前（{target}）去了商店"),"keywords":["3天前","商店"],"aliases":[],"evidence":{"quote":"我３天前去了商店","turn_id":"turn_2"},"confidence":0.9,"importance":0.6}
+        ]});
+        let applied2 = apply_ok_with_times(&mut conn, &parsed2, &vec!["turn_2".to_string()], &turn_messages2, &turn_times2);
+        assert_eq!(applied2.accepted, 1, "阿拉伯3天前应对应源话全角３天前: {:?}", applied2.review);
+    }
+
+
+    #[test]
+    fn half_relative_time_is_not_treated_as_five_and_wrong_dates_rejected() {
+        let (db, stopwords) = setup_apply_db();
+        let (_lock, mut env) = EnvGuard::lock();
+        env.set("EXTRACT_STOPWORDS", stopwords.to_str().unwrap());
+        let mut conn = db.conn();
+        let raw_time = "2026-12-23T12:00:00Z";
+        let local_time = format_local_message_time(raw_time);
+        let base = parse_anchor_local_date(&local_time).unwrap();
+        let wrong_days = (base - ChronoDuration::days(5)).format("%Y-%m-%d").to_string();
+        let wrong_months = add_months_clamped(base, -5).unwrap().format("%Y-%m-%d").to_string();
+        let wrong_years = add_months_clamped(base, -60).unwrap().format("%Y-%m-%d").to_string();
+        let cases = [
+            ("半个月前", wrong_months.as_str()),
+            ("半年前", wrong_years.as_str()),
+            ("半天前", wrong_days.as_str()),
+        ];
+        for (idx, (phrase, wrong_date)) in cases.iter().enumerate() {
+            let tid = format!("turn_half_{idx}");
+            let mut turn_messages = HashMap::new();
+            let quote = format!("我{phrase}提到过");
+            turn_messages.insert(tid.clone(), quote.clone());
+            let mut turn_times: HashMap<String, Vec<(String, String)>> = HashMap::new();
+            turn_times.insert(tid.clone(), vec![(quote.clone(), local_time.clone())]);
+            let parsed = json!({"ops": [
+                {"op":"add","type":"experience","content":format!("她{phrase}提到过"),"keywords":["提到","时间"],"aliases":[],"evidence":{"quote":quote,"turn_id":tid},"confidence":0.9,"importance":0.6},
+                {"op":"add","type":"experience","content":format!("她{phrase}（{wrong_date}）提到过"),"keywords":["提到","日期"],"aliases":[],"evidence":{"quote":quote,"turn_id":tid},"confidence":0.9,"importance":0.6}
+            ]});
+            let applied = apply_ok_with_times(&mut conn, &parsed, &vec![tid.clone()], &turn_messages, &turn_times);
+            assert_eq!(applied.accepted, 1, "相对说法原样保留应通过 [{phrase}]: {:?}", applied.review);
+            assert_eq!(applied.rejected, 1, "把半误算成 5 的绝对日期必须拒收 [{phrase}]");
+            assert_eq!(applied.review[1]["reason"].as_str(), Some("literal_not_grounded"), "半不得进入相对日期推导 [{phrase}]");
+        }
+        // 半小时等既有时间表达仍可正常通过（不被误算成 5 小时）。
+        let mut turn_messages = HashMap::new();
+        turn_messages.insert("turn_hour".to_string(), "我半小时前吃了药".to_string());
+        let parsed_hour = json!({"ops": [
+            {"op":"add","type":"experience","content":"她半小时前吃了药","keywords":["半小时","吃药"],"aliases":[],"evidence":{"quote":"我半小时前吃了药","turn_id":"turn_hour"},"confidence":0.9,"importance":0.6}
+        ]});
+        let applied_hour = apply_ok(&mut conn, &parsed_hour, &vec!["turn_hour".to_string()], &turn_messages);
+        assert_eq!(applied_hour.accepted, 1, "半小时既有写法不应回归: {:?}", applied_hour.review);
+    }
+
+    #[test]
+    fn standalone_chinese_number_grounding_and_idiom_boundary() {
+        let (db, stopwords) = setup_apply_db();
+        let (_lock, mut env) = EnvGuard::lock();
+        env.set("EXTRACT_STOPWORDS", stopwords.to_str().unwrap());
+        let mut conn = db.conn();
+        let turn_ids = vec!["turn_1".to_string()];
+        let mut turn_messages = HashMap::new();
+        turn_messages.insert("turn_1".to_string(), "她有".to_string());
+        let parsed = json!({"ops": [
+            {"op":"add","type":"experience","content":"她有三","keywords":["数量","拥有"],"aliases":[],"evidence":{"quote":"她有","turn_id":"turn_1"},"confidence":0.9,"importance":0.6}
+        ]});
+        let applied = apply_ok(&mut conn, &parsed, &turn_ids, &turn_messages);
+        assert_eq!(applied.accepted, 0, "源话没有数量依据的“她有三”应拒收");
+        assert_eq!(applied.review[0]["reason"].as_str(), Some("literal_not_grounded"));
+
+        // 固定成语“三思”不是数量，不应误判为需 ground 的数字 token。
+        let mut turn_messages_idiom = HashMap::new();
+        turn_messages_idiom.insert("turn_1".to_string(), "她三思".to_string());
+        let parsed_idiom = json!({"ops": [
+            {"op":"add","type":"cognition","content":"她三思而行","keywords":["三思","谨慎"],"aliases":[],"evidence":{"quote":"她三思","turn_id":"turn_1"},"confidence":0.9,"importance":0.6}
+        ]});
+        let applied_idiom = apply_ok(&mut conn, &parsed_idiom, &turn_ids, &turn_messages_idiom);
+        assert_eq!(applied_idiom.accepted, 1, "三思不应被当成独立数量误拒: {:?}", applied_idiom.review);
+
+        // 源话有相同独立数量，或阿拉伯 3 与中文三归一化一致时通过。
+        turn_messages.insert("turn_1".to_string(), "她有三".to_string());
+        let applied_ok = apply_ok(&mut conn, &parsed, &turn_ids, &turn_messages);
+        assert_eq!(applied_ok.accepted, 1);
+    }
+
+
+    #[test]
+    fn half_quantity_forms_do_not_match_zero_and_same_forms_pass() {
+        let (db, stopwords) = setup_apply_db();
+        let (_lock, mut env) = EnvGuard::lock();
+        env.set("EXTRACT_STOPWORDS", stopwords.to_str().unwrap());
+        let mut conn = db.conn();
+        for (idx, (source, good, bad)) in [
+            ("我半小时前吃了药", "她半小时前吃了药", "她0小时前吃了药"),
+            ("我半个月前提到过", "她半个月前提到过", "她0个月前提到过"),
+        ].into_iter().enumerate() {
+            let tid = format!("turn_half_q_{idx}");
+            let mut turn_messages = HashMap::new();
+            turn_messages.insert(tid.clone(), source.to_string());
+            let parsed = json!({"ops": [
+                {"op":"add","type":"experience","content":good,"keywords":["时间","数量"],"aliases":[],"evidence":{"quote":source,"turn_id":tid},"confidence":0.9,"importance":0.6},
+                {"op":"add","type":"experience","content":bad,"keywords":["时间","数量"],"aliases":[],"evidence":{"quote":source,"turn_id":tid},"confidence":0.9,"importance":0.6}
+            ]});
+            let applied = apply_ok(&mut conn, &parsed, &vec![tid.clone()], &turn_messages);
+            assert_eq!(applied.accepted, 1, "同为半写法应通过: {source} -> {good}; {:?}", applied.review);
+            assert_eq!(applied.rejected, 1, "数字 0 不得匹配半写法: {source} -> {bad}; {:?}", applied.review);
+            assert_eq!(applied.review[1]["reason"].as_str(), Some("literal_not_grounded"), "半与 0 必须区分: {source}");
+        }
+    }
+
+    #[tokio::test]
+    async fn extract_prompt_includes_message_created_at_and_time_rules() {
+        let _provider_lock = crate::chat::PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let db = TempDb::new();
+        let (_lock, mut env) = EnvGuard::lock();
+        let seen: SeenBodies = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(mock_array_content_ops)).with_state(seen.clone());
+        let base = serve_extract_mock(router).await;
+        setup_extract_mock_env(&db, &mut env, &base);
+        let conn = db.conn();
+        seed_character(&conn, "c1");
+        seed_chat(&conn, "c1", "ch1");
+        conn.execute("INSERT INTO turns(id,character_id,chat_id,seq,status) VALUES('turn_1','c1','ch1',1,'done')", []).unwrap();
+        conn.execute("INSERT INTO messages(id,chat_id,character_id,role,content,turn_id,created_at) VALUES('msg_1','ch1','c1','assistant','我昨天去了公园','turn_1','2026-12-23T04:00:00.000Z')", []).unwrap();
+        let job = JobRow { id: "job-time".into(), character_id: "c1".into(), chat_id: Some("ch1".into()), job_type: "memory_extract".into(), attempts: 1, payload: json!({"chat_id":"ch1","turn_ids":["turn_1"]}) };
+        let _ = process_memory_extract(&db.path, &job).await;
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("created_at") && system.contains("绝对日期") && system.contains("禁止补造"), "抽取提示应包含真实时间规则: {system}");
+        let input: Value = serde_json::from_str(requests[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(input["messages"][0]["created_at"], json!("2026-12-23T04:00:00.000Z"), "输入消息应保留 UTC 原始时间");
+        let expected_local = format_local_message_time("2026-12-23T04:00:00.000Z");
+        assert_eq!(input["messages"][0]["created_at_local"], json!(expected_local), "输入消息应同时带上与校验一致的本地时间");
+    }
+
 }

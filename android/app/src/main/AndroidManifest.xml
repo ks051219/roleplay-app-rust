@@ -18,9 +18,10 @@
             <data android:mimeType="application/json" />
         </intent>
     </queries>
-    <!-- 内网验收用明文 HTTP（NAS 192.168.2.204:18787）；上线改 HTTPS 后移除 -->
+    <!-- 仅本机回环允许明文 HTTP；远程服务器必须使用 HTTPS -->
     <application
-        android:usesCleartextTraffic="true"
+        android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:allowBackup="false"
         android:label="面具 · 深度测试"
         android:icon="@mipmap/ic_launcher"

@@ -25,7 +25,7 @@ fun LockScreen(vm: AppViewModel) {
     fun launch() {
         val activity = context as? FragmentActivity
         if (activity == null) {
-            error = "当前界面无法启动指纹验证"
+            error = "当前页面不能验证指纹，请稍后再试"
             return
         }
         error = null
@@ -55,7 +55,7 @@ fun LockScreen(vm: AppViewModel) {
         Spacer(Modifier.height(16.dp))
         Text("应用已锁定", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
         Spacer(Modifier.height(6.dp))
-        Text(error ?: "请验证指纹解锁（仅本次启动验证一次）",
+        Text(error ?: "请验证指纹解锁（这次打开只需验证一次）",
             fontSize = 12.sp, color = Wx.Sub)
         Spacer(Modifier.height(16.dp))
         Button(onClick = { launch() }) { Text("验证指纹") }

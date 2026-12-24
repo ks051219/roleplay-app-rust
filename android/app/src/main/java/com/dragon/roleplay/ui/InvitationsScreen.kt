@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -32,18 +34,18 @@ fun InvitationsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     suspend fun reload() {
         when (val r = vm.api.invitations(cid)) {
             is ApiResult.Success -> { items.clear(); items.addAll(Models.invitations(r.body)); loaded = true }
-            is ApiResult.Failure -> { loaded = true; vm.show("${r.code}: ${r.message}") }
+            is ApiResult.Failure -> { loaded = true; vm.show("${userErrorText(r.code, r.message)}") }
         }
     }
     LaunchedEffect(cid) { reload() }
 
-    PageScaffold("邀约与小事件", vm, nav, right = {
+    PageScaffold("她可以主动提起的事", vm, nav, right = {
         TextButton(onClick = { showEditor = true }) {
             Text("＋ 添加", color = Wx.Green, fontSize = 12.sp)
         }
     }) { modifier ->
         Column(modifier.fillMaxSize().background(Wx.Bg)) {
-            Text("记下想让她主动提起的邀约或小事件；开启主动消息后，待处理的条目会由她在合适的时候自然提起。",
+            Text("记下想让她主动提起的邀约或小事；开启她主动发消息后，还没提的条目会由她在合适的时候自然提起。",
                 fontSize = 11.sp, color = Wx.Sub, lineHeight = 17.sp,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
             LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp),
@@ -51,13 +53,13 @@ fun InvitationsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 contentPadding = PaddingValues(bottom = 16.dp)) {
                 items(items, key = { it.id }) { inv ->
                     val statusLabel = when (inv.status) {
-                        "done" -> "已完成"; "cancelled" -> "已取消"; else -> "待处理"
+                        "done" -> "已完成"; "cancelled" -> "已取消"; else -> "还没提"
                     }
                     Card(colors = CardDefaults.cardColors(containerColor = Color.White),
                         shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(12.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                val kindLabel = if (inv.kind == "event") "小事件" else "邀约"
+                                val kindLabel = if (inv.kind == "event") "小事" else "邀约"
                                 Surface(shape = RoundedCornerShape(10.dp), color = Wx.GreenSoft) {
                                     Text(kindLabel, fontSize = 10.sp, color = Wx.GreenDark,
                                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp))
@@ -77,16 +79,16 @@ fun InvitationsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                                         scope.launch {
                                             when (val r = vm.api.updateInvitation(cid, inv.id, "done")) {
                                                 is ApiResult.Success -> { vm.show("已完成"); reload() }
-                                                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                                             }
                                         }
-                                    }) { Text("标记已完成", fontSize = 12.sp, color = Wx.Green) }
+                                    }) { Text("标为已完成", fontSize = 12.sp, color = Wx.Green) }
                                 }
                                 TextButton(onClick = {
                                     scope.launch {
                                         when (val r = vm.api.deleteInvitation(cid, inv.id)) {
                                             is ApiResult.Success -> { vm.show("已删除"); reload() }
-                                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                                         }
                                     }
                                 }) { Text("删除", fontSize = 12.sp, color = Wx.Danger) }
@@ -95,7 +97,7 @@ fun InvitationsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     }
                 }
                 if (items.isEmpty() && loaded) {
-                    item { Text("还没有邀约或小事件，点右上角「＋ 添加」记下一条。",
+                    item { Text("还没有她可以主动提起的事，点右上角「＋ 添加」记下一条。",
                         fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.padding(20.dp)) }
                 }
             }
@@ -107,18 +109,18 @@ fun InvitationsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
         var detail by remember { mutableStateOf("") }
         var kind by remember { mutableStateOf("invite") }
         WxAlertDialog(onDismissRequest = { showEditor = false }, containerColor = Color.White,
-            title = { Text("添加邀约或小事件") },
+            title = { Text("添加邀约或小事") },
             text = {
                 Column {
                     WxTextField(value = title, onValueChange = { title = it.take(120) },
                         label = { Text("想让她主动提起什么", fontSize = 12.sp) }, singleLine = true,
                         modifier = Modifier.widthIn(max = dialogInputWidth("想让她主动提起什么")))
                     WxTextField(value = detail, onValueChange = { detail = it.take(2000) },
-                        label = { Text("细节（可选）", fontSize = 12.sp) }, minLines = 2,
+                        label = { Text("补充说明（可选）", fontSize = 12.sp) }, minLines = 2,
                         modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
                     Text("类型", fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.padding(top = 8.dp))
                     Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 4.dp)) {
-                        listOf("invite" to "主动邀约", "event" to "小事件").forEach { (key, label) ->
+                        listOf("invite" to "邀约", "event" to "小事").forEach { (key, label) ->
                             FilterChip(selected = kind == key, onClick = { kind = key },
                                 label = { Text(label, fontSize = 11.sp) },
                                 modifier = Modifier.padding(end = 6.dp))
@@ -131,7 +133,7 @@ fun InvitationsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     scope.launch {
                         when (val r = vm.api.createInvitation(cid, title.trim(), detail.trim(), kind)) {
                             is ApiResult.Success -> { showEditor = false; vm.show("已添加"); reload() }
-                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                         }
                     }
                 }) { Text("保存", color = Wx.Green) }

@@ -199,6 +199,9 @@ pub(crate) struct ProviderChannel {
     /// 仅对启用该开关的候选生效：请求附带 `"thinking":{"type":"disabled"}`。
     #[serde(default)]
     pub(crate) thinking_disabled: bool,
+    /// 解析候选时记录本次是否允许私网/本地中继；运行时客户端校验沿用该设置。
+    #[serde(default)]
+    pub(crate) allow_private: bool,
 }
 
 fn default_timeout() -> f64 { 60.0 }
@@ -263,6 +266,7 @@ fn candidate_signature(channel: &ProviderChannel) -> String {
 fn prepare_provider_candidate(mut channel: ProviderChannel, allow_private: bool) -> Result<ProviderChannel, ApiError> {
     channel.base_url = normalize_base_url(&channel.base_url);
     crate::providers::validate_base_url_with(&channel.base_url, allow_private)?;
+    channel.allow_private = allow_private;
     Ok(channel)
 }
 
@@ -493,7 +497,7 @@ where
         Ok(v) => Ok(v),
         Err(first_err) => {
             if should_retry_phi_fallback(&first_err) {
-                match crate::prompt::phi_fallback_messages(messages, input_budget) {
+                match crate::prompt::non_first_system_fallback_messages(messages, input_budget) {
                     Ok(Some(fallback_messages)) => {
                         match chat_completion_failover_candidates_with_deadline(&candidates, deadline, |ch| build_payload(ch, &fallback_messages)).await {
                             Ok(v) => Ok(v),
@@ -554,7 +558,7 @@ where
             failures.push(format!("candidate {}: upstream_not_configured", idx + 1));
             continue;
         }
-        let client = match reqwest::Client::builder().timeout(timeout).build() {
+        let client = match crate::providers::build_upstream_client(&candidate.base_url, candidate.allow_private, timeout).await {
             Ok(c) => c,
             Err(_) => { failures.push(format!("candidate {}: client_error", idx + 1)); continue; }
         };
@@ -775,9 +779,9 @@ where
         }
         // reqwest timeout 保持候选自身语义；连接+首 token 预读的共享预算由外层 timeout 限制。
         // 锁定的 stream 在 timeout 返回后不再被外层 timeout 包裹，长回复不会被共享预算截断。
-        let client = match reqwest::Client::builder().timeout(candidate_own_timeout(candidate)).build() {
+        let client = match crate::providers::build_upstream_client(&candidate.base_url, candidate.allow_private, candidate_own_timeout(candidate)).await {
             Ok(c) => c,
-            Err(_) => { failures.push(format!("candidate {}: client_error", idx + 1)); continue; }
+            Err(_) => { failures.push(format!("candidate {}: client_error", idx + 1)); continue 'candidate; }
         };
         let url = format!("{}/chat/completions", candidate.base_url.trim_end_matches('/'));
         let mut payload = build_payload(candidate);
@@ -980,7 +984,7 @@ fn apply_thinking_disabled(payload: &mut Value, channel: &ProviderChannel) {
 fn build_stream_payload(channel: &ProviderChannel, messages: &[Value], temperature: f64, max_tokens: i64, generation: Option<&Value>) -> Value {
     let mut payload = json!({
         "model": channel.default_model,
-        "messages": messages,
+        "messages": crate::prompt::strip_internal_message_markers(messages),
         "stream": channel.stream,
         "temperature": temperature,
     });
@@ -1106,21 +1110,21 @@ fn recent_normal_history(conn: &Connection, character_id: &str, limit: i64) -> R
     ).optional()?;
     let Some(normal_chat_id) = normal_chat else { return Ok(Vec::new()); };
     let sql = format!(
-        "SELECT m.role, m.content, m.structured_json FROM messages m \
+        "SELECT m.role, m.content, m.structured_json, m.created_at FROM messages m \
          WHERE m.chat_id = ? AND m.character_id = ? AND m.role IN ('user','assistant') \
            AND {} ORDER BY m.created_at DESC, m.id DESC LIMIT ?",
         PROMPT_HISTORY_FILTER_SQL
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params![normal_chat_id, character_id, limit], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?))
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, String>(3)?))
     })?.collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
-    let history = rows.into_iter().rev().filter_map(|(role, text, structured)| {
+    let history = rows.into_iter().rev().filter_map(|(role, text, structured, created_at)| {
         let (clean, _) = clean_message_content(text, None);
         if clean.trim().is_empty() { None } else {
             let clean = if role == "assistant" { append_options_to_history(clean, structured) } else { clean };
-            Some((role, clean))
+            Some((role, crate::prompt::format_history_message(&created_at, &clean)))
         }
     }).collect();
     Ok(history)
@@ -1144,7 +1148,7 @@ pub(crate) async fn generate_and_store_theater_opening(state: &AppState, charact
     let (body, _channel) = chat_completion_with_phi_fallback("main", None, &messages, Some(opening_input_budget), |channel, msgs| {
         let mut payload = json!({
             "model": channel.default_model,
-            "messages": msgs,
+            "messages": crate::prompt::strip_internal_message_markers(msgs),
             "stream": false,
             "temperature": 0.8,
         });
@@ -1291,7 +1295,7 @@ fn prepare_turn(
     )?;
 
     let history_sql = format!(
-        "SELECT m.role, m.content, m.structured_json FROM messages m \
+        "SELECT m.role, m.content, m.structured_json, m.created_at FROM messages m \
          WHERE m.chat_id = ? AND m.character_id = ? AND m.id <> ? AND m.role IN ('user','assistant') \
            AND {} ORDER BY m.created_at DESC, m.id DESC LIMIT ?",
         PROMPT_HISTORY_FILTER_SQL
@@ -1299,15 +1303,15 @@ fn prepare_turn(
     let mut stmt = tx.prepare(&history_sql)?;
     let rows = stmt
         .query_map(params![chat_id, character_id, user_message_id, history_limit], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?))
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, String>(3)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
-    let history: Vec<(String, String)> = rows.into_iter().rev().filter_map(|(role, text, structured)| {
+    let history: Vec<(String, String)> = rows.into_iter().rev().filter_map(|(role, text, structured, created_at)| {
         let (clean, _) = clean_message_content(text, None);
         if clean.trim().is_empty() { None } else {
             let clean = if role == "assistant" { append_options_to_history(clean, structured) } else { clean };
-            Some((role, clean))
+            Some((role, crate::prompt::format_history_message(&created_at, &clean)))
         }
     }).collect();
     let history = if chat_kind == "theater" {
@@ -2283,7 +2287,7 @@ pub async fn send_message(
             let mut retried: Option<Result<LockedUpstream, ApiError>> = None;
             let mut budget_error: Option<ApiError> = None;
             if should_retry_phi_fallback(&first_err) {
-                match crate::prompt::phi_fallback_messages(&messages, Some(stream_input_budget)) {
+                match crate::prompt::non_first_system_fallback_messages(&messages, Some(stream_input_budget)) {
                     Ok(Some(fallback_messages)) => {
                         // PHI 回退调用禁止内部再叠加 stream_options 重试，保证该候选总请求最多 2 次。
                         retried = Some(open_stream_upstream_candidates_with_deadline(&candidates, stream_deadline, false, |ch| {
@@ -2598,6 +2602,7 @@ mod tests {
             extra_headers: HashMap::new(),
             fallback_profiles: Vec::new(),
             thinking_disabled: false,
+            allow_private: true,
         }
     }
 
@@ -4186,7 +4191,9 @@ mod tests {
         let prompt_text = prepared.messages.iter()
             .filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n");
         assert!(prompt_text.contains("正常用户输入A1"));
+        assert!(prompt_text.contains("] 正常用户输入A1"), "prepare_turn 历史应带时间前缀");
         assert!(prompt_text.contains("最新版本回答A1"));
+        assert!(prompt_text.contains("] 最新版本回答A1"));
         assert!(!prompt_text.contains("旧版本回答A1"));
         assert!(prompt_text.contains("失败轮用户输入A2"));
         assert!(!prompt_text.contains("半截失败回复A2"));
@@ -4201,6 +4208,7 @@ mod tests {
         // A1/A2 第二处：舞台引用的普通聊天历史共用同一过滤规则
         let recent = recent_normal_history(&conn, "char-1", 50).unwrap();
         let recent_text = recent.iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(recent_text.contains("] 最新版本回答A1"), "recent_normal_history 历史应带时间前缀");
         assert!(recent_text.contains("最新版本回答A1"));
         assert!(!recent_text.contains("旧版本回答A1"));
         assert!(!recent_text.contains("半截失败回复A2"));
@@ -4234,6 +4242,8 @@ mod tests {
             &conn, "chat-1", "char-1", "u-current", "2026-01-01T02:00:00.000Z",
         ).unwrap();
         let text = rows.iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("] 重新生成前的用户A1"), "regenerate_history_rows 历史应带时间前缀");
+        assert!(text.contains("] 重新生成新版A1"));
         assert!(text.contains("重新生成前的用户A1"));
         assert!(text.contains("重新生成新版A1"));
         assert!(!text.contains("重新生成旧版A1"));
@@ -4854,7 +4864,11 @@ mod tests {
     }
 
     fn test_system_text(messages: &[Value]) -> String {
-        messages.iter().find(|m| m["role"].as_str() == Some("system")).and_then(|m| m["content"].as_str()).unwrap_or("").to_string()
+        messages.iter()
+            .filter(|m| m["role"].as_str() == Some("system"))
+            .filter_map(|m| m["content"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[tokio::test]
@@ -5255,6 +5269,7 @@ mod tests {
             conn.execute("UPDATE characters SET age=25, nsfw_enabled=0 WHERE id='char-1'", []).unwrap();
             conn.execute("DELETE FROM app_settings WHERE key='nsfw_global_enabled'", []).unwrap();
             conn.execute("INSERT INTO chats(id,character_id,title,kind,theater_status,created_at,updated_at) VALUES('theater-open-test','char-1','小剧场','theater','active','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')", []).unwrap();
+            conn.execute("INSERT INTO messages(id,chat_id,character_id,role,content,turn_id,created_at) VALUES('open-history-user','chat-1','char-1','user','开场白前的普通历史消息','open-history-turn','2026-01-01T00:00:05.000Z')", []).unwrap();
         }
         let seen: Seen = Arc::new(Mutex::new(Vec::new()));
         let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(json_explicit_with_seen)).with_state(seen.clone());
@@ -5266,6 +5281,9 @@ mod tests {
         let content: String = conn.query_row("SELECT content FROM messages WHERE chat_id='theater-open-test'", [], |r| r.get(0)).unwrap();
         assert!(content.contains("脱光衣服") && content.contains("做爱"), "离线词表输出硬闸停用后开场白应正常入库");
         assert_eq!(seen.lock().unwrap().len(), 1, "开场白生成应调用一次上游");
+        let opening_msgs = seen.lock().unwrap()[0]["messages"].as_array().cloned().unwrap_or_default();
+        let opening_text: String = opening_msgs.iter().filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n");
+        assert!(opening_text.contains("] 开场白前的普通历史消息"), "AI 开场白引用的普通聊天历史应带时间前缀: {opening_text}");
     }
 
     #[tokio::test]
@@ -5376,6 +5394,35 @@ mod tests {
         assert_eq!(merged.matches("【PHI发送回退】").count(), 1, "回退只保留一份 PHI");
         assert_eq!(merged.matches("深插入世界书约束").count(), 1, "深插入块只保留一份");
         assert!(second_msgs.iter().all(|m| !(m["role"].as_str() == Some("system") && m["content"].as_str().map(|c| c.contains("【PHI发送回退】")).unwrap_or(false))), "回退后不再有 PHI system 消息");
+    }
+
+
+    #[tokio::test]
+    async fn normal_chat_without_phi_retries_when_provider_rejects_non_first_system() {
+        let _env_lock = PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ensure_test_key();
+        let db = ChatTempDb::new();
+        {
+            let conn = db.conn();
+            insert_prompt_history_fixture(&conn);
+        }
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(sse_reject_tail_system_then_ok)).with_state(seen.clone());
+        let sse = collect_chat_sse(&db, router, "client-nonfirst-system-fallback", "你好").await.unwrap();
+        assert!(sse.contains("回退成功"), "普通聊天无 PHI 也应回退成功: {sse}");
+        let payloads = seen.lock().unwrap().clone();
+        assert_eq!(payloads.len(), 2, "provider 拒绝非首条 system 后应回退重试一次");
+        assert!(payloads.iter().all(|p| p["messages"].as_array().unwrap().iter()
+            .all(|m| m.as_object().map(|o| !o.contains_key("_dsh_current_user")).unwrap_or(true))), "内部当前用户标记必须在上游请求前剥离");
+        let first_msgs = payloads[0]["messages"].as_array().unwrap();
+        assert!(first_msgs.iter().skip(1).any(|m| m["role"].as_str() == Some("system")), "普通聊天动态 system 确实是非首条 system");
+        assert!(first_msgs.iter().all(|m| m["content"].as_str().map(|c| !c.starts_with(crate::prompt::POST_HISTORY_PREFIX)).unwrap_or(true)), "该普通聊天请求没有 PHI");
+        let second_msgs = payloads[1]["messages"].as_array().unwrap();
+        assert!(second_msgs.iter().skip(1).all(|m| m["role"].as_str() != Some("system")), "回退后不得残留任何非首条 system 消息");
+        let last = second_msgs.last().unwrap();
+        assert_eq!(last["role"].as_str(), Some("user"));
+        let merged = last["content"].as_str().unwrap();
+        assert!(merged.contains("你好") && merged.contains("当前本地时间："), "动态 system 内容应按顺序合并进最后用户消息: {merged}");
     }
 
     #[tokio::test]

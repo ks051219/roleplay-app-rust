@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -20,6 +22,16 @@ import com.dragon.roleplay.core.ApiResult
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+
+private fun stateKindLabel(k: String): String = when (k) {
+    "string" -> "文字"
+    "int" -> "整数"
+    "number" -> "小数"
+    "bool" -> "是/否"
+    "enum" -> "单选"
+    "list" -> "多行列表"
+    else -> k
+}
 
 @Composable
 fun StateDefsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
@@ -45,7 +57,7 @@ fun StateDefsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     val arr = JSONObject(r.body).optJSONArray("items")
                     defs = (0 until (arr?.length() ?: 0)).map { arr!!.getJSONObject(it) }
                 }
-                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
             }
         }
     }
@@ -53,7 +65,7 @@ fun StateDefsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
 
     fun submit() {
         if (busy) return
-        if (name.trim().isBlank()) { vm.show("变量名不能为空"); return }
+        if (name.trim().isBlank()) { vm.show("请填写项目名称"); return }
         busy = true
         scope.launch {
             val body = JSONObject().apply {
@@ -71,7 +83,7 @@ fun StateDefsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
             }
             when (val r = vm.api.upsertStateDef(cid, body.toString())) {
                 is ApiResult.Success -> { busy = false; addOpen = false; reload() }
-                is ApiResult.Failure -> { busy = false; vm.show("${r.code}: ${r.message}") }
+                is ApiResult.Failure -> { busy = false; vm.show("${userErrorText(r.code, r.message)}") }
             }
         }
     }
@@ -81,11 +93,11 @@ fun StateDefsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
             TextButton(onClick = { nav.popBackStack() }, contentPadding = PaddingValues(0.dp)) {
                 Text("‹", fontSize = 30.sp, color = Wx.Text)
             }
-            Text("状态变量", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Wx.Text, modifier = Modifier.weight(1f))
+            Text("当前状态项目", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Wx.Text, modifier = Modifier.weight(1f))
             TextButton(onClick = { editingId = null; name = ""; label = ""; kind = "string"; options = ""; minText = ""; maxText = ""; initial = ""; enabled = true; addOpen = true }) { Text("新增", color = Wx.Green) }
         }
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp)) {
-            Text("这里定义当前状态的变量白名单；聊天里只读显示，模型只能按定义更新。", fontSize = 12.sp, color = Wx.Sub, lineHeight = 18.sp)
+            Text("这里设置聊天里能显示哪些当前状态；聊天里只显示，AI 只能按这里的设置更新。", fontSize = 12.sp, color = Wx.Sub, lineHeight = 18.sp)
             Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(enabled = !templateBusy, onClick = {
                     if (!templateBusy) {
@@ -94,18 +106,18 @@ fun StateDefsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                             try {
                                 when (val r = vm.api.installStateTemplate(cid)) {
                                     is ApiResult.Success -> reload()
-                                    is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                    is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                                 }
                             } finally {
                                 templateBusy = false
                             }
                         }
                     }
-                }) { Text(if (templateBusy) "加载中…" else "加载默认模板", fontSize = 12.sp) }
+                }) { Text(if (templateBusy) "载入中…" else "载入默认项目", fontSize = 12.sp) }
                 OutlinedButton(onClick = { reload() }) { Text("刷新", fontSize = 12.sp) }
             }
             Spacer(Modifier.height(10.dp))
-            if (defs.isEmpty()) Text("还没有状态变量，可以点“加载默认模板”或新增。", fontSize = 12.sp, color = Wx.Sub)
+            if (defs.isEmpty()) Text("还没有当前状态项目，可以点“载入默认项目”或新增。", fontSize = 12.sp, color = Wx.Sub)
             defs.forEach { d ->
                 val id = d.optString("id"); val n = d.optString("name"); val lb = d.optString("label").ifBlank { n }
                 val k = d.optString("kind"); val itemEnabled = d.optBoolean("enabled", true)
@@ -121,13 +133,13 @@ fun StateDefsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(lb, fontSize = 14.sp, color = Wx.Text, fontWeight = FontWeight.Medium)
-                        Text("$n · $k" + if (!itemEnabled) " · 已停用" else "", fontSize = 11.sp, color = Wx.Sub)
+                        Text("$n · ${stateKindLabel(k)}" + if (!itemEnabled) " · 已停用" else "", fontSize = 11.sp, color = Wx.Sub)
                     }
                     TextButton(onClick = {
                         scope.launch {
                             when (val r = vm.api.deleteStateDef(cid, id)) {
                                 is ApiResult.Success -> reload()
-                                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                             }
                         }
                     }) { Text("删除", fontSize = 12.sp, color = Wx.Danger) }
@@ -139,21 +151,21 @@ fun StateDefsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     if (addOpen) {
         WxAlertDialog(
             onDismissRequest = { addOpen = false }, containerColor = Color.White,
-            title = { Text(if (editingId == null) "新增状态变量" else "编辑状态变量") },
+            title = { Text(if (editingId == null) "新增当前状态项目" else "编辑当前状态项目") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    WxTextField(name, { name = it }, label = { Text("变量名（白名单键）") }, singleLine = true,
-                        modifier = Modifier.widthIn(max = dialogInputWidth("变量名（白名单键）")))
-                    WxTextField(label, { label = it }, label = { Text("显示名称") }, singleLine = true,
+                    WxTextField(name, { name = it }, label = { Text("项目名称（内部用，不用管）") }, singleLine = true,
+                        modifier = Modifier.widthIn(max = dialogInputWidth("项目名称（内部用，不用管）")))
+                    WxTextField(label, { label = it }, label = { Text("显示给用户看的名字") }, singleLine = true,
                         modifier = Modifier.widthIn(max = dialogInputWidth("显示名称")))
-                    Text("类型", fontSize = 12.sp, color = Wx.Sub)
+                    Text("内容类型", fontSize = 12.sp, color = Wx.Sub)
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("string" to "文本", "int" to "整数", "number" to "小数", "bool" to "布尔", "enum" to "枚举", "list" to "列表").forEach { (v, l) ->
+                        listOf("string" to "文字", "int" to "整数", "number" to "小数", "bool" to "是/否", "enum" to "单选", "list" to "多行列表").forEach { (v, l) ->
                             TextButton(onClick = { kind = v }, contentPadding = PaddingValues(2.dp)) { Text(l, color = if (kind == v) Wx.Green else Wx.Sub, fontSize = 12.sp) }
                         }
                     }
-                    if (kind == "enum") WxTextField(options, { options = it }, label = { Text("枚举项，用逗号分隔") }, singleLine = true,
-                        modifier = Modifier.widthIn(max = dialogInputWidth("枚举项，用逗号分隔")))
+                    if (kind == "enum") WxTextField(options, { options = it }, label = { Text("可选值，用逗号分开") }, singleLine = true,
+                        modifier = Modifier.widthIn(max = dialogInputWidth("可选值，用逗号分开")))
                     if (kind == "int" || kind == "number") {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             WxTextField(minText, { minText = it }, label = { Text("最小值") }, singleLine = true, modifier = Modifier.weight(1f))

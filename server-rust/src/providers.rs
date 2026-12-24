@@ -7,9 +7,11 @@ use axum::Json;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 use std::os::unix::fs::PermissionsExt;
+use reqwest::Url;
 use serde_json::{json, Map, Value};
 
 fn config_path() -> PathBuf {
@@ -29,23 +31,152 @@ pub(crate) fn validate_base_url(raw: &str) -> Result<String, ApiError> {
     validate_base_url_with(raw, allow_private())
 }
 
+fn upstream_url_not_allowed() -> ApiError {
+    ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "upstream_url_not_allowed",
+        "base_url must use https/public address (set UPSTREAM_ALLOW_PRIVATE=true for local relays)",
+    )
+}
+
+fn ipv4_mapped_from_ipv6(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let s = ip.segments();
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff {
+        return Some(Ipv4Addr::new(
+            (s[6] >> 8) as u8, (s[6] & 0xff) as u8,
+            (s[7] >> 8) as u8, (s[7] & 0xff) as u8,
+        ));
+    }
+    None
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    if a == 0 || a == 10 || a == 127 || a >= 224 { return false; }
+    if a == 100 && (b & 0xc0) == 64 { return false; } // 100.64.0.0/10 CGNAT
+    if a == 169 && b == 254 { return false; } // 169.254.0.0/16 link-local
+    if a == 172 && (16..=31).contains(&b) { return false; } // 172.16.0.0/12 private
+    if a == 192 && b == 168 { return false; } // 192.168.0.0/16 private
+    if a == 192 && b == 0 && (c == 0 || c == 2) { return false; } // 192.0.0.0/24 + 192.0.2.0/24
+    if a == 192 && b == 88 && c == 99 { return false; } // deprecated 6to4 relay
+    if a == 198 && (b == 18 || b == 19) { return false; } // benchmarking
+    if a == 198 && b == 51 && c == 100 { return false; } // documentation
+    if a == 203 && b == 0 && c == 113 { return false; } // documentation
+    true
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped) = ipv4_mapped_from_ipv6(ip) {
+        return is_public_ipv4(mapped);
+    }
+    let s = ip.segments();
+    // 仅接受 2000::/3 全球单播；其余（::、::1、fc00::/7、fe80::/10、ff00::/8 等）一律拒绝。
+    if (s[0] & 0xe000) != 0x2000 { return false; }
+    if s[0] == 0x2001 && s[1] == 0x0000 { return false; } // Teredo 2001::/32
+    if s[0] == 0x2002 { return false; } // 6to4 2002::/16
+    if s[0] == 0x2001
+        && (s[1] == 0x0db8 || (s[1] & 0xfff0) == 0x0010 || (s[1] & 0xfff0) == 0x0020 || s[1] == 0x0002)
+    {
+        return false; // documentation / ORCHID / benchmarking 等保留段
+    }
+    if s[0] == 0x3fff && (s[1] & 0xf000) == 0 { return false; } // 3fff::/20 documentation
+    true
+}
+
+/// 纯公共地址判定：私网、回环、链路本地、未指定、多播、CGNAT、文档/保留段及 IPv4-mapped 均正确处理。
+pub(crate) fn is_public_upstream_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+/// 仅 DNS 解析结果可使用代理/TUN 的 fake-IP 段 198.18.0.0/15；直填 IP 字面量仍走严格公共地址判定。
+fn is_fake_proxy_ipv4(ip: Ipv4Addr) -> bool {
+    let a = ip.octets();
+    a[0] == 198 && (a[1] == 18 || a[1] == 19)
+}
+
+fn dns_resolved_addr_allowed(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4) || is_fake_proxy_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+/// DNS 多地址必须全部为公共地址或 fake-IP，并固定首个通过校验的地址；任一其它私网/保留地址即整体拒绝。
+fn resolved_addr_to_pin(addrs: &[SocketAddr]) -> Option<SocketAddr> {
+    if addrs.is_empty() || addrs.iter().any(|addr| !dns_resolved_addr_allowed(addr.ip())) {
+        return None;
+    }
+    addrs.first().copied()
+}
+
 /// 纯校验版本：测试可直接传入 allow_private，避免改全局环境变量。
 pub(crate) fn validate_base_url_with(raw: &str, allow_private: bool) -> Result<String, ApiError> {
     let value = raw.trim().trim_end_matches('/');
-    let (scheme, rest) = value.split_once("://").ok_or_else(|| ApiError::validation("base_url must start with http:// or https://"))?;
-    if !matches!(scheme, "http" | "https") || rest.is_empty() || rest.contains('?') || rest.contains('#') {
+    let mut url = Url::parse(value).map_err(|_| ApiError::validation("invalid base_url"))?;
+    let scheme = url.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return Err(ApiError::validation("base_url must start with http:// or https://"));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
         return Err(ApiError::validation("invalid base_url"));
     }
-    let host = rest.split('/').next().unwrap_or("").split(':').next().unwrap_or("").to_lowercase();
-    let private = host == "localhost" || host == "::1" || host.starts_with("127.") || host.starts_with("10.")
-        || host.starts_with("192.168.") || ["172.16.","172.17.","172.18.","172.19.","172.20.","172.21.","172.22.","172.23.","172.24.","172.25.","172.26.","172.27.","172.28.","172.29.","172.30.","172.31."].iter().any(|p| host.starts_with(p))
-        || host == "169.254.169.254";
-    if !allow_private && (scheme != "https" || private) {
-        return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "upstream_url_not_allowed", "base_url must use https/public address (set UPSTREAM_ALLOW_PRIVATE=true for local relays)"));
+    let authority = value.split_once("://").map(|(_, rest)| rest.split('/').next().unwrap_or("")).unwrap_or("");
+    if authority.contains('@') || !url.username().is_empty() || url.password().is_some() {
+        return Err(ApiError::validation("invalid base_url"));
+    }
+    let host = url.host_str().ok_or_else(|| ApiError::validation("invalid base_url"))?;
+    let host_trim = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+    // 域名尾点会让请求 URL host 与 DNS 固定键不一致，统一在此拒绝（任何 allow_private 模式）。
+    if host_trim.parse::<IpAddr>().is_err() && host_trim.ends_with('.') {
+        return Err(ApiError::validation("invalid base_url"));
+    }
+    if !allow_private {
+        if scheme != "https" { return Err(upstream_url_not_allowed()); }
+        if let Ok(ip) = host_trim.parse::<IpAddr>() {
+            if !is_public_upstream_ip(ip) { return Err(upstream_url_not_allowed()); }
+        } else {
+            let domain = host_trim.to_ascii_lowercase();
+            if domain == "localhost" || domain.ends_with(".localhost") {
+                return Err(upstream_url_not_allowed());
+            }
+        }
     }
     let mut out = value.to_string();
-    if !rest.contains('/') { out.push_str("/v1"); }
+    if url.path() == "/" { out.push_str("/v1"); }
     Ok(out)
+}
+
+/// 请求前异步构建上游客户端：同步策略校验 + 公共域名 DNS 全部结果为公共地址并固定首个地址，禁用重定向。
+pub(crate) async fn build_upstream_client(
+    base_url: &str,
+    allow_private: bool,
+    timeout: Duration,
+) -> Result<reqwest::Client, ApiError> {
+    let normalized = validate_base_url_with(base_url, allow_private)?;
+    let url = Url::parse(&normalized).map_err(|_| ApiError::validation("invalid base_url"))?;
+    let host = url.host_str().ok_or_else(|| ApiError::validation("invalid base_url"))?;
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    if !allow_private {
+        let host_trim = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+        if host_trim.parse::<IpAddr>().is_err() {
+            // 与 validate_base_url_with 保持同一 host 键：不 trim、不改写，直接使用 URL 中的 host。
+            let domain = host;
+            let port = url.port_or_known_default().ok_or_else(|| ApiError::validation("invalid base_url"))?;
+            let addrs = tokio::time::timeout(timeout, tokio::net::lookup_host((domain, port))).await
+                .map_err(|_| upstream_url_not_allowed())?
+                .map_err(|_| upstream_url_not_allowed())?
+                .collect::<Vec<SocketAddr>>();
+            let pinned = resolved_addr_to_pin(&addrs).ok_or_else(upstream_url_not_allowed)?;
+            // 固定到已验证地址，避免解析与请求之间的 DNS 重绑定；多地址时固定第一个已验证地址。
+            builder = builder.resolve(domain, pinned);
+        }
+    }
+    builder.build().map_err(|_| ApiError::internal())
 }
 fn read_config() -> Result<Value, ApiError> {
     let raw = fs::read_to_string(config_path()).map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "Provider configuration error"))?;
@@ -411,10 +542,12 @@ pub async fn clear_profile_key(State(state): State<AppState>, headers: HeaderMap
 }
 
 async fn probe_models(config: &Value) -> Result<Value, ApiError> {
-    let base = validate_base_url(config.get("base_url").and_then(Value::as_str).unwrap_or(""))?;
+    let allow_private = allow_private();
+    let base = validate_base_url_with(config.get("base_url").and_then(Value::as_str).unwrap_or(""), allow_private)?;
     let env_name = config.get("api_key_env").and_then(Value::as_str).unwrap_or("");
     let key = chat::get_provider_key(env_name);
-    let mut req = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().map_err(|_| ApiError::internal())?.get(format!("{base}/models"));
+    let client = build_upstream_client(&base, allow_private, Duration::from_secs(5)).await?;
+    let mut req = client.get(format!("{base}/models"));
     if !key.is_empty() { req = req.header("Authorization", format!("Bearer {key}")); }
     if let Some(h) = config.get("extra_headers").and_then(Value::as_object) { for (k,v) in h { if let Some(s) = v.as_str() { req = req.header(k, s); } } }
     let started = std::time::Instant::now();
@@ -456,7 +589,8 @@ fn probe_chat_payload(config: &Value) -> Value {
     payload
 }
 async fn probe_chat(config: &Value) -> Result<Value, ApiError> {
-    let base = validate_base_url(config.get("base_url").and_then(Value::as_str).unwrap_or(""))?;
+    let allow_private = allow_private();
+    let base = validate_base_url_with(config.get("base_url").and_then(Value::as_str).unwrap_or(""), allow_private)?;
     let env_name = config.get("api_key_env").and_then(Value::as_str).unwrap_or("");
     let key = chat::get_provider_key(env_name);
     let model = config.get("default_model").and_then(Value::as_str).unwrap_or("").trim().to_string();
@@ -465,7 +599,7 @@ async fn probe_chat(config: &Value) -> Result<Value, ApiError> {
     }
     let mut payload = probe_chat_payload(config);
     let timeout_s = config.get("timeout_s").and_then(Value::as_f64).unwrap_or(15.0).clamp(1.0, 30.0);
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs_f64(timeout_s)).build().map_err(|_| ApiError::internal())?;
+    let client = build_upstream_client(&base, allow_private, std::time::Duration::from_secs_f64(timeout_s)).await?;
     let mut req = client.post(format!("{base}/chat/completions"))
         .header("Content-Type", "application/json");
     if !key.is_empty() { req = req.header("Authorization", format!("Bearer {key}")); }
@@ -709,5 +843,126 @@ mod tests {
         assert!(refs.contains(&"other".to_string()));
         assert!(refs.contains(&"main channel".to_string()));
         assert!(refs.contains(&"extractor channel".to_string()));
+    }
+
+    #[test]
+    fn public_upstream_ip_rejects_private_reserved_and_mapped_addresses() {
+        for raw in [
+            "127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254",
+            "100.64.0.1", "0.0.0.0", "224.0.0.1", "240.0.0.1", "255.255.255.255",
+            "192.0.2.1", "198.18.0.1",
+        ] {
+            assert!(!is_public_upstream_ip(raw.parse().unwrap()), "IPv4 should be blocked: {raw}");
+        }
+        for raw in ["8.8.8.8", "1.1.1.1", "93.184.216.34"] {
+            assert!(is_public_upstream_ip(raw.parse().unwrap()), "IPv4 should be public: {raw}");
+        }
+        for raw in [
+            "::1", "::", "fe80::1", "fc00::1", "fd00::1", "ff02::1",
+            "::ffff:127.0.0.1", "::ffff:10.0.0.1", "2001:db8::1",
+            "2001::1", "2002:7f00:1::", "2002:0a00:1::",
+        ] {
+            assert!(!is_public_upstream_ip(raw.parse().unwrap()), "IPv6 should be blocked: {raw}");
+        }
+        for raw in ["2606:4700:4700::1111", "2001:4860:4860::8888", "::ffff:8.8.8.8"] {
+            assert!(is_public_upstream_ip(raw.parse().unwrap()), "IPv6 should be public: {raw}");
+        }
+    }
+
+    #[test]
+    fn validate_base_url_parses_hosts_and_rejects_credentials_query_fragment_and_private_hosts() {
+        assert_eq!(validate_base_url_with("https://8.8.8.8", false).unwrap(), "https://8.8.8.8/v1");
+        assert_eq!(validate_base_url_with("https://8.8.8.8/v1/", false).unwrap(), "https://8.8.8.8/v1");
+        assert_eq!(
+            validate_base_url_with("https://[2606:4700:4700::1111]", false).unwrap(),
+            "https://[2606:4700:4700::1111]/v1",
+        );
+        assert!(validate_base_url_with("https://[::ffff:8.8.8.8]/v1", false).is_ok());
+        assert_eq!(validate_base_url_with("http://127.0.0.1:9", true).unwrap(), "http://127.0.0.1:9/v1");
+        assert_eq!(validate_base_url_with("http://[::1]:9/v1", true).unwrap(), "http://[::1]:9/v1");
+
+        for bad in [
+            "https://user:pass@8.8.8.8/v1", "https://user@8.8.8.8/v1",
+            "https://8.8.8.8/v1?x=1", "https://8.8.8.8/v1#frag", "ftp://8.8.8.8/v1",
+            "not-a-url",
+        ] {
+            let err = validate_base_url_with(bad, false).unwrap_err();
+            assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY, "invalid URL: {bad}");
+        }
+        for blocked in [
+            "http://8.8.8.8/v1", "https://127.0.0.1/v1", "https://10.0.0.1/v1",
+            "https://172.16.0.1/v1", "https://192.168.1.1/v1", "https://169.254.169.254/v1",
+            "https://100.64.0.1/v1", "https://[::1]/v1", "https://[::ffff:127.0.0.1]/v1",
+            "https://localhost/v1", "https://foo.localhost/v1", "https://2130706433/v1",
+            "https://0x7f000001/v1",
+        ] {
+            let err = validate_base_url_with(blocked, false).unwrap_err();
+            assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY, "blocked URL: {blocked}");
+            assert_eq!(err.code, "upstream_url_not_allowed", "blocked URL code: {blocked}");
+        }
+    }
+
+    #[test]
+    fn trailing_dot_domains_are_rejected_in_all_modes() {
+        for bad in ["https://example.com./v1", "https://sub.example.com.:8443/v1"] {
+            let err = validate_base_url_with(bad, false).unwrap_err();
+            assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY, "trailing dot: {bad}");
+            let err_private = validate_base_url_with(bad, true).unwrap_err();
+            assert_eq!(err_private.status, StatusCode::UNPROCESSABLE_ENTITY, "trailing dot private: {bad}");
+        }
+        let err = validate_base_url_with("http://localhost.:8080/v1", true).unwrap_err();
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn dns_fake_ip_policy_only_allows_resolved_198_18_addresses() {
+        let fake: IpAddr = "198.18.0.13".parse().unwrap();
+        let fake19: IpAddr = "198.19.255.254".parse().unwrap();
+        let public: IpAddr = "8.8.8.8".parse().unwrap();
+        let private: IpAddr = "10.0.0.1".parse().unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+
+        assert!(!is_public_upstream_ip(fake));
+        assert!(dns_resolved_addr_allowed(fake));
+        assert!(dns_resolved_addr_allowed(fake19));
+        for denied in [private, loopback, "169.254.1.1".parse().unwrap(), "100.64.0.1".parse().unwrap(),
+                       "224.0.0.1".parse().unwrap(), "192.0.2.1".parse().unwrap(), "::1".parse().unwrap()] {
+            assert!(!dns_resolved_addr_allowed(denied), "denied={denied}");
+        }
+        let err = validate_base_url_with("https://198.18.0.13/v1", false).unwrap_err();
+        assert_eq!(err.code, "upstream_url_not_allowed");
+        let err_http = validate_base_url_with("http://8.8.8.8/v1", false).unwrap_err();
+        assert_eq!(err_http.code, "upstream_url_not_allowed");
+
+        let addr = |raw: &str| SocketAddr::new(raw.parse::<IpAddr>().unwrap(), 443);
+        assert_eq!(resolved_addr_to_pin(&[addr("8.8.8.8"), addr("198.18.0.13")]), Some(addr("8.8.8.8")));
+        assert_eq!(resolved_addr_to_pin(&[addr("198.18.0.13"), addr("8.8.8.8")]), Some(addr("198.18.0.13")));
+        assert_eq!(resolved_addr_to_pin(&[addr("8.8.8.8"), addr("10.0.0.1")]), None);
+        assert_eq!(resolved_addr_to_pin(&[addr("198.18.0.13"), addr("10.0.0.1")]), None);
+        assert_eq!(resolved_addr_to_pin(&[]), None);
+    }
+
+    #[tokio::test]
+    async fn build_upstream_client_rejects_trailing_dot_before_dns() {
+        let err = build_upstream_client("https://example.com./v1", false, Duration::from_millis(50)).await
+            .err().expect("trailing dot domain must be rejected before lookup");
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+        let err_private = build_upstream_client("http://example.com./v1", true, Duration::from_millis(50)).await
+            .err().expect("trailing dot domain must be rejected in private mode");
+        assert_eq!(err_private.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn build_upstream_client_handles_local_and_public_literals_without_network() {
+        let local = build_upstream_client("http://127.0.0.1:9/v1", true, Duration::from_millis(500)).await;
+        assert!(local.is_ok(), "allow_private local relay should build");
+        let public_literal = build_upstream_client("https://8.8.8.8/v1", false, Duration::from_millis(500)).await;
+        assert!(public_literal.is_ok(), "public IP literal should build without DNS");
+        let blocked = build_upstream_client("https://127.0.0.1/v1", false, Duration::from_millis(500)).await
+            .err().expect("private IP must be blocked");
+        assert_eq!(blocked.code, "upstream_url_not_allowed");
+        let blocked_http = build_upstream_client("http://127.0.0.1:9/v1", false, Duration::from_millis(500)).await
+            .err().expect("http must be blocked");
+        assert_eq!(blocked_http.code, "upstream_url_not_allowed");
     }
 }

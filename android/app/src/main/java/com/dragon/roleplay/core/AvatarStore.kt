@@ -80,11 +80,14 @@ object AvatarStore {
         }
     }
 
-    /** 从 SAF Uri 读取图片，居中裁剪成正方形并缩放到 512×512 的 PNG（保留透明底）。 */
-    suspend fun save(context: Context, characterId: String, uri: Uri): SaveResult = withContext(Dispatchers.IO) {
+    /**
+     * 从 SAF Uri 读取图片，居中裁剪成正方形并缩放到 512×512 的 PNG（保留透明底）。
+     * maxInputBytes 默认 5MB；角色卡 PNG 自带卡面可放宽到导入文件上限（20MB）。
+     */
+    suspend fun save(context: Context, characterId: String, uri: Uri, maxInputBytes: Long = MAX_INPUT_BYTES): SaveResult = withContext(Dispatchers.IO) {
         if (characterId.isBlank()) return@withContext SaveResult.DECODE_FAILED
         val app = context.applicationContext
-        val bytes = when (val input = readInput(app, uri, MAX_INPUT_BYTES)) {
+        val bytes = when (val input = readInput(app, uri, maxInputBytes)) {
             InputResult.TooLarge -> return@withContext SaveResult.TOO_LARGE
             InputResult.Failed -> return@withContext SaveResult.DECODE_FAILED
             is InputResult.Ok -> input.bytes

@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import android.content.Context
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.basicMarquee
@@ -25,11 +27,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavHostController
 import com.dragon.roleplay.core.ApiResult
-import com.dragon.roleplay.core.GrowthAxisPolicy
+import com.dragon.roleplay.core.GrowthAxisStageValue
+import com.dragon.roleplay.core.GrowthAxisValue
+import com.dragon.roleplay.core.GrowthAxesValue
+import com.dragon.roleplay.core.GrowthStageMapping
 import com.dragon.roleplay.core.AvatarStore
 import com.dragon.roleplay.data.CharacterState
 import com.dragon.roleplay.data.GrowthState
 import com.dragon.roleplay.data.GrowthAxis
+import com.dragon.roleplay.data.GrowthAxes
 import com.dragon.roleplay.data.Memory
 import com.dragon.roleplay.data.Models
 import com.dragon.roleplay.data.TrainingEvent
@@ -65,6 +71,29 @@ internal object GrowthRelationEdit {
     fun relationToSave(raw: String): String = limitInput(raw).trim()
 }
 
+private fun GrowthAxis.toMappingValue(): GrowthAxisValue =
+    GrowthAxisValue(name, custom, stages.map { GrowthAxisStageValue(it.name, it.desc) })
+
+private fun GrowthAxes.toMappingValue(): GrowthAxesValue =
+    GrowthAxesValue(training.toMappingValue(), heart.toMappingValue(), relation.toMappingValue(), guide.toMappingValue())
+
+private fun GrowthAxisValue.toJsonObject(): JSONObject = JSONObject().apply {
+    put("name", name)
+    put("custom", custom)
+    put("stages", JSONArray().apply {
+        stages.forEach { stage ->
+            put(JSONObject().put("name", stage.name).put("desc", stage.desc))
+        }
+    })
+}
+
+private fun GrowthAxesValue.toJsonObject(): JSONObject = JSONObject().apply {
+    put("training", training.toJsonObject())
+    put("heart", heart.toJsonObject())
+    put("relation", relation.toJsonObject())
+    put("guide", guide.toJsonObject())
+}
+
 @Composable
 fun GrowthScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     LaunchedEffect(cid) { vm.selectCharacter(cid) }
@@ -75,7 +104,7 @@ fun GrowthScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     val list = withContext(Dispatchers.Default) { Models.characters(r.body) }
                     vm.characters.clear(); vm.characters.addAll(list)
                 }
-                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
             }
         }
     }
@@ -117,74 +146,67 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
     var favorites by remember(cid) { mutableStateOf((prefs.getString("favorites", "goals,diary,summaries,world") ?: "goals,diary,summaries,world").split(",").filter { it.isNotBlank() }.toSet()) }
     val scope = rememberCoroutineScope()
     val nsfwActive = growth?.nsfwActive == true
-    val customAxes = growth?.growthAxes
-    val trainingAxis = customAxes?.training
-    val heartAxis = customAxes?.heart
-    val relationAxis = customAxes?.relation
-    val relationCustom = GrowthAxisPolicy.relationCustomActive(relationAxis?.custom == true, relationAxis?.stages?.size ?: 0)
-    val relationStagesDisplay = if (relationCustom) relationAxis!!.stages.map { it.name } else StageLabels.relationStages()
-    val relationAxisName = if (relationCustom && relationAxis?.name?.isNotBlank() == true) relationAxis.name else StageLabels.RELATION_AXIS
-    val relationIdx = (growth?.relationStageIndex ?: 0).coerceIn(0, 4)
-    val relationDisplay = if (relationCustom) relationStagesDisplay.getOrElse(relationIdx) { growth?.relationStage ?: "初识" } else StageLabels.relation(growth?.relationStage ?: "初识")
-    val trainingCustom = nsfwActive && trainingAxis?.custom == true && !trainingAxis.stages.isNullOrEmpty()
-    val heartCustom = nsfwActive && heartAxis?.custom == true && !heartAxis.stages.isNullOrEmpty()
-    val trainingStages = if (trainingCustom) trainingAxis!!.stages.map { it.name } else StageLabels.stages(vm.adultTrainingLabel, nsfwActive)
-    val axisName = if (trainingCustom && trainingAxis?.name?.isNotBlank() == true) trainingAxis.name else StageLabels.axis(vm.adultTrainingLabel, nsfwActive)
-    val trainingIdx = ((growth?.trainingStageIndex ?: 0).coerceIn(0, (trainingStages.size - 1).coerceAtLeast(0)))
-    val trainDisplay = if (trainingCustom) trainingStages.getOrElse(trainingIdx) { growth?.trainingStage ?: "默契" } else StageLabels.stage(growth?.trainingStage ?: "未服", vm.adultTrainingLabel, nsfwActive)
-    val guideAxis = customAxes?.guide
-    val guideCustom = guideAxis?.custom == true && !guideAxis.stages.isNullOrEmpty()
-    val heartStages = if (heartCustom) heartAxis!!.stages.map { it.name } else listOf("紧闭着", "留着缝", "试着打开", "暂不设防", "坦然敞开")
-    val heartAxisName = if (heartCustom && heartAxis?.name?.isNotBlank() == true) heartAxis.name else "心门"
-    val heartIdx = ((growth?.heartDefenseStageIndex ?: heartStages.indexOf(growth?.heartDefenseStage ?: "紧闭着").coerceAtLeast(0)).coerceIn(0, (heartStages.size - 1).coerceAtLeast(0)))
-    val heartDisplay = if (heartCustom) heartStages.getOrElse(heartIdx) { growth?.heartDefenseStage ?: "紧闭着" } else heartStages.getOrElse(heartIdx) { growth?.heartDefenseStage ?: "紧闭着" }
-    val guideStages = if (guideCustom) guideAxis!!.stages.map { it.name } else listOf("未动心", "留意", "心动", "失守", "主动靠近", "完全攻略")
-    val guideAxisName = if (guideCustom && guideAxis?.name?.isNotBlank() == true) guideAxis.name else "攻略进度"
-    val guideIdx = ((growth?.guideStageIndex ?: 0).coerceIn(0, (guideStages.size - 1).coerceAtLeast(0)))
-    val guideDisplay = guideStages.getOrElse(guideIdx) { "未动心" }
+    val mappingAxes = growth?.growthAxes?.toMappingValue()
+    val trainingAxisValue = mappingAxes?.training
+    val heartAxisValue = mappingAxes?.heart
+    val relationAxisValue = mappingAxes?.relation
+    val guideAxisValue = mappingAxes?.guide
+    val relationStagesDisplay = GrowthStageMapping.displayStages("relation", relationAxisValue)
+    val relationAxisName = GrowthStageMapping.displayAxisName("relation", relationAxisValue)
+    val relationDisplay = GrowthStageMapping.displayValue(
+        "relation", relationAxisValue, growth?.relationStage ?: "初识", growth?.relationStageIndex,
+    )
+    val trainingStages = GrowthStageMapping.displayStages("training", trainingAxisValue)
+    val axisName = GrowthStageMapping.displayAxisName("training", trainingAxisValue)
+    val trainDisplay = GrowthStageMapping.displayValue(
+        "training", trainingAxisValue, growth?.trainingStage ?: "未服", growth?.trainingStageIndex,
+    )
+    val guideStages = GrowthStageMapping.displayStages("guide", guideAxisValue)
+    val guideAxisName = GrowthStageMapping.displayAxisName("guide", guideAxisValue)
+    val guideIdx = (growth?.guideStageIndex ?: 0).coerceIn(0, (guideStages.size - 1).coerceAtLeast(0))
+    val guideDisplay = guideStages.getOrElse(guideIdx) { guideStages.firstOrNull().orEmpty() }
+    val heartStages = GrowthStageMapping.displayStages("heart", heartAxisValue)
+    val heartAxisName = GrowthStageMapping.displayAxisName("heart", heartAxisValue)
+    val heartIdx = GrowthStageMapping.currentIndex(
+        "heart", heartAxisValue, growth?.heartDefenseStage ?: "戒备", growth?.heartDefenseStageIndex,
+    )
+    val heartDisplay = GrowthStageMapping.displayValue(
+        "heart", heartAxisValue, growth?.heartDefenseStage ?: "戒备", growth?.heartDefenseStageIndex,
+    )
     val featureCatalog = remember(cid, personaVersion, memories.size) { listOf(
-        GrowthFeature("goals", "成长目标", "目标板", "目", Routes.growthGoals(cid)),
+        GrowthFeature("goals", "她的目标", "目标列表", "目", Routes.growthGoals(cid)),
         GrowthFeature("weekly", "成长周报", "近 7 天", "报", Routes.weeklyReport(cid)),
-        GrowthFeature("summaries", "前情提要", "章节摘要", "提", Routes.summaries(cid)),
-        GrowthFeature("album", "名场面回忆册", "收藏", "藏", Routes.album(cid)),
-        GrowthFeature("diary", "角色日记", "手账", "记", Routes.diaries(cid)),
-        GrowthFeature("state", "状态与生活线", "编辑", "态", Routes.characterState(cid)),
-        GrowthFeature("life", "此刻与生活线", "作息 / 当前状态", "活", Routes.life(cid)),
-        GrowthFeature("relations", "角色关系网", "独立关系", "网", Routes.relations(cid)),
-        GrowthFeature("statevars", "状态变量", "白名单", "量", Routes.stateVars(cid)),
-        GrowthFeature("storysaves", "剧情存档", "分支 / 存档点", "存", Routes.storySaves(cid)),
-        GrowthFeature("events", "成长事件", "时间线", "历", Routes.growthEvents(cid)),
+        GrowthFeature("summaries", "前情提要", "前情提要", "提", Routes.summaries(cid)),
+        GrowthFeature("album", "回忆册", "收藏", "藏", Routes.album(cid)),
+        GrowthFeature("diary", "角色日记", "角色日记", "记", Routes.diaries(cid)),
+        GrowthFeature("state", "当前状态与近况", "编辑", "态", Routes.characterState(cid)),
+        GrowthFeature("life", "此刻与近况", "作息安排 / 当前状态", "活", Routes.life(cid)),
+        GrowthFeature("relations", "她和其他人的关系", "她对别人的看法", "网", Routes.relations(cid)),
+        GrowthFeature("statevars", "当前状态项目", "可显示的项目", "量", Routes.stateVars(cid)),
+        GrowthFeature("storysaves", "剧情存档", "新分支 / 存档", "存", Routes.storySaves(cid)),
+        GrowthFeature("events", "发生过的重要事", "时间线", "历", Routes.growthEvents(cid)),
         GrowthFeature("milestones", "共同纪念日", "里程碑", "念", Routes.milestones(cid)),
-        GrowthFeature("invitations", "邀约与小事件", "主动提起", "邀", Routes.invitations(cid)),
+        GrowthFeature("invitations", "她可以主动提起的事", "主动提起", "邀", Routes.invitations(cid)),
         GrowthFeature("conflicts", "争执与和好", "记录", "争", Routes.conflicts(cid)),
-        GrowthFeature("persona", "当前人格", "v$personaVersion", "格", Routes.persona(cid)),
+        GrowthFeature("persona", "当前性格", "第 $personaVersion 版", "格", Routes.persona(cid)),
         GrowthFeature("addresses", "称呼成长", "按阶段设置", "称", Routes.addressTerms(cid)),
         GrowthFeature("unlocks", "感情阶段解锁", "查看", "锁", Routes.relationUnlocks(cid)),
         GrowthFeature("memories", "记忆", "${memories.size} 条", "忆", Routes.memories(cid)),
-        GrowthFeature("world", "世界书", "打开", "书", Routes.world(cid)),
+        GrowthFeature("world", "背景设定（世界书）", "人物、世界和规则", "书", Routes.world(cid)),
         GrowthFeature("settings", "设置", "内容模式 / 模型", "设", Routes.SETTINGS),
     ) }
 
     fun openAxisEditor(key: String) {
         axisEditKey = key
-        when (key) {
-            "relation" -> {
-                editAxisName = if (relationAxis?.custom == true) relationAxis.name else relationAxisName
-                editAxisStages = if (relationAxis?.custom == true) relationAxis.stages.map { it.name to it.desc } else relationStagesDisplay.map { it to "" }
-            }
-            "training" -> {
-                editAxisName = if (trainingAxis?.custom == true) trainingAxis.name else axisName
-                editAxisStages = if (trainingAxis?.custom == true) trainingAxis.stages.map { it.name to it.desc } else trainingStages.map { it to "" }
-            }
-            "heart" -> {
-                editAxisName = if (heartAxis?.custom == true) heartAxis.name else heartAxisName
-                editAxisStages = if (heartAxis?.custom == true) heartAxis.stages.map { it.name to it.desc } else heartStages.map { it to "" }
-            }
-            else -> {
-                editAxisName = if (guideAxis?.custom == true) guideAxis.name else guideAxisName
-                editAxisStages = if (guideAxis?.custom == true) guideAxis.stages.map { it.name to it.desc } else guideStages.map { it to "" }
-            }
+        val axisValue = when (key) {
+            "relation" -> relationAxisValue
+            "training" -> trainingAxisValue
+            "heart" -> heartAxisValue
+            else -> guideAxisValue
         }
+        val seed = GrowthStageMapping.editorSeed(key, axisValue)
+        editAxisName = seed.name
+        editAxisStages = seed.stages.map { it.name to it.desc }
     }
 
     suspend fun reload() {
@@ -203,7 +225,7 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
                     val g = withContext(Dispatchers.Default) { Models.growth(r.body) }
                     growth = g; vm.growthCache[cid] = g
                 }
-                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
             }
             when (val r = pD.await()) {
                 is ApiResult.Success -> personaVersion =
@@ -276,10 +298,10 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
                             moreMenu = false; showEvents = true
                         })
                     }
-                    DropdownMenuItem(text = { Text("另存人格分支") }, onClick = {
+                    DropdownMenuItem(text = { Text("另存一份性格设定") }, onClick = {
                         moreMenu = false; showBranch = true
                     })
-                    DropdownMenuItem(text = { Text("重置人格", color = Wx.Danger) }, onClick = {
+                    DropdownMenuItem(text = { Text("重置性格", color = Wx.Danger) }, onClick = {
                         moreMenu = false; showReset = true
                     })
                     DropdownMenuItem(text = { Text("更换头像") }, onClick = {
@@ -323,7 +345,7 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
                         .clickable { nav.navigate(Routes.characterState(cid)) }.padding(12.dp)) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             Text("她的生活", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text, modifier = Modifier.weight(1f))
-                            Text("状态与生活线 ›", fontSize = 11.sp, color = Wx.Green)
+                            Text("当前状态与近况 ›", fontSize = 11.sp, color = Wx.Green)
                         }
                         Row(Modifier.padding(top = 6.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             (if (statusParts.isEmpty()) listOf("暂无状态") else statusParts).forEach { part ->
@@ -356,13 +378,13 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
                     }
                 }
                 2 -> {
-                    SectionTitle("角色与阶段")
+                    SectionTitle("她的资料")
                     Column(Modifier.fillMaxWidth().background(Color.White, RoundedCornerShape(16.dp))) {
-                        LinkRow("角色年龄", g?.age?.let { "$it 岁" } ?: "未设置") {
+                        LinkRow("她的年龄", g?.age?.let { "$it 岁" } ?: "未设置") {
                             ageEditText = g?.age?.toString().orEmpty()
                             ageEditOpen = true
                         }
-                        LinkRow("成长阶段轴", "感情 / ${axisName} / ${if (nsfwActive) guideAxisName else heartAxisName}") {
+                        LinkRow("成长阶段", "感情 / ${axisName} / ${if (nsfwActive) guideAxisName else heartAxisName}") {
                             axisPickerOpen = true
                         }
                         LinkRow("自定义常用显示", "") { favoriteOpen = true }
@@ -413,12 +435,19 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
                                 }
                             }
                             Text(listOfNotNull(g?.age?.let { "${it} 岁" }, g?.seed?.identity?.takeIf { it.isNotBlank() })
-                                .joinToString(" · ").ifBlank { "资料待补充" }, fontSize = 11.sp, color = Wx.Sub, maxLines = 1, modifier = Modifier.padding(top = 2.dp))
+                                .joinToString(" · ").ifBlank { "还有资料没填" }, fontSize = 11.sp, color = Wx.Sub, maxLines = 1, modifier = Modifier.padding(top = 2.dp))
                         }
                         TextButton(onClick = { ageEditText = g?.age?.toString().orEmpty(); ageEditOpen = true }, contentPadding = PaddingValues(horizontal = 4.dp)) {
-                            Text("年龄 ›", fontSize = 11.sp, color = Wx.Green)
+                            Text("修改年龄 ›", fontSize = 11.sp, color = Wx.Green)
                         }
                     }
+                    // 成长体检：放在概览顶部，进入成长页即可看到，不依赖“更多功能”或自定义常用。
+                    GrowthQuickTile(
+                        title = "成长体检",
+                        subtitle = "看看她最近过得怎么样",
+                        badge = "检",
+                        modifier = Modifier.padding(top = 10.dp),
+                    ) { nav.navigate(Routes.growthCheckup(cid)) }
                     // 感情阶段：原本的进度条模式，常驻展开、不折叠
                     Column(Modifier.fillMaxWidth().padding(top = 10.dp).background(Color.White, RoundedCornerShape(16.dp)).padding(12.dp)) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -498,7 +527,7 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
         WxAlertDialog(
             onDismissRequest = { axisPickerOpen = false },
             containerColor = Color.White,
-            title = { Text("成长阶段轴") },
+            title = { Text("成长阶段") },
             text = {
                 Column {
                     val axisEntries = mutableListOf(
@@ -560,23 +589,26 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
     // 心防手动设置
     if (heartEditOpen) {
         WxAlertDialog(onDismissRequest = { heartEditOpen = false }, containerColor = Color.White,
-            title = { Text("设置心防阶段") },
+            title = { Text("设置戒备程度") },
             text = {
                 Column {
                     Text("${heartAxisName}阶段：${heartStages.joinToString(" → ")}", fontSize = 11.sp, color = Wx.Sub)
                     Row(Modifier.padding(top = 8.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        heartStages.forEach { st ->
-                            FilterChip(selected = heartDisplay == st, onClick = {
-                                scope.launch {
-                                    when (val r = vm.api.setHeartDefense(cid, st)) {
-                                        is ApiResult.Success -> {
-                                            val updated = withContext(Dispatchers.Default) { Models.growth(r.body) }
-                                            growth = updated
-                                            vm.growthCache[cid] = updated
-                                            heartEditOpen = false
-                                            vm.show("心防已更新")
+                        heartStages.forEachIndexed { index, st ->
+                            FilterChip(selected = heartIdx == index, onClick = {
+                                val stage = GrowthStageMapping.manualStageValue("heart", heartAxisValue, index)
+                                if (stage != null) {
+                                    scope.launch {
+                                        when (val r = vm.api.setHeartDefense(cid, stage)) {
+                                            is ApiResult.Success -> {
+                                                val updated = withContext(Dispatchers.Default) { Models.growth(r.body) }
+                                                growth = updated
+                                                vm.growthCache[cid] = updated
+                                                heartEditOpen = false
+                                                vm.show("戒备程度已更新")
+                                            }
+                                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                                         }
-                                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
                                     }
                                 }
                             }, label = { Text(st, fontSize = 11.sp) })
@@ -594,18 +626,21 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
                 Column {
                     Text("${guideAxisName}：${guideStages.joinToString(" → ")}", fontSize = 11.sp, color = Wx.Sub)
                     Row(Modifier.padding(top = 8.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        guideStages.forEach { st ->
-                            FilterChip(selected = guideDisplay == st, onClick = {
-                                scope.launch {
-                                    when (val r = vm.api.setGuideProgress(cid, st)) {
-                                        is ApiResult.Success -> {
-                                            val updated = withContext(Dispatchers.Default) { Models.growth(r.body) }
-                                            growth = updated
-                                            vm.growthCache[cid] = updated
-                                            guideEditOpen = false
-                                            vm.show("攻略进度已更新")
+                        guideStages.forEachIndexed { index, st ->
+                            FilterChip(selected = guideIdx == index, onClick = {
+                                val stage = GrowthStageMapping.manualStageValue("guide", guideAxisValue, index)
+                                if (stage != null) {
+                                    scope.launch {
+                                        when (val r = vm.api.setGuideProgress(cid, stage)) {
+                                            is ApiResult.Success -> {
+                                                val updated = withContext(Dispatchers.Default) { Models.growth(r.body) }
+                                                growth = updated
+                                                vm.growthCache[cid] = updated
+                                                guideEditOpen = false
+                                                vm.show("关系进展已更新")
+                                            }
+                                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                                         }
-                                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
                                     }
                                 }
                             }, label = { Text(st, fontSize = 11.sp) })
@@ -617,25 +652,19 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
     }
 
     if (axisEditKey != null) {
-        val editingTraining = axisEditKey == "training"
-        val editingHeart = axisEditKey == "heart"
-        val editingRelation = axisEditKey == "relation"
-        val editingGuide = axisEditKey == "guide"
+        val editingKey = axisEditKey ?: ""
+        val editingTraining = editingKey == "training"
+        val editingHeart = editingKey == "heart"
+        val editingRelation = editingKey == "relation"
+        val editingGuide = editingKey == "guide"
         val titleName = if (editingTraining) axisName else if (editingHeart) heartAxisName else if (editingRelation) relationAxisName else guideAxisName
-        val otherTraining = if (trainingAxis?.custom == true) trainingAxis else null
-        val otherHeart = if (heartAxis?.custom == true) heartAxis else null
-        fun axisObject(name: String, stages: List<Pair<String, String>>): JSONObject {
-            val arr = JSONArray()
-            stages.forEach { (n, d) -> arr.put(JSONObject().put("name", n.trim()).put("desc", d.trim())) }
-            return JSONObject().put("name", name.trim()).put("stages", arr)
-        }
         WxAlertDialog(onDismissRequest = { axisEditKey = null }, containerColor = Color.White,
-            title = { Text("编辑${titleName}轴") },
+            title = { Text("修改阶段名称") },
             text = {
                 Column {
-                    Text("轴名称", fontSize = 11.sp, color = Wx.Sub)
+                    Text("阶段名称", fontSize = 11.sp, color = Wx.Sub)
                     WxTextField(editAxisName, { editAxisName = it }, singleLine = true,
-                        modifier = Modifier.widthIn(max = dialogInputWidth("轴名称")))
+                        modifier = Modifier.widthIn(max = dialogInputWidth("阶段名称")))
                     editAxisStages.forEachIndexed { idx, (nm, ds) ->
                         Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text("${idx + 1}.", fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.width(24.dp))
@@ -652,30 +681,22 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
                             label = { Text("阶段说明（可选）", fontSize = 10.sp) })
                     }
                     if (!editingRelation && editAxisStages.size < 8) TextButton(onClick = { editAxisStages = editAxisStages + ("" to "") }) { Text("＋ 添加阶段", fontSize = 12.sp, color = Wx.Green) }
-                    Text(if (editingRelation) "感情阶段固定 5 个阶段，只改显示名称和说明；阶段说明会进入提示词。" else "支持 2–8 个阶段；阶段说明会进入提示词，让模型理解当前阶段含义。", fontSize = 10.sp, color = Wx.Sub)
+                    Text(if (editingRelation) "感情阶段固定 5 个阶段，只改显示名称和说明；阶段说明会作为背景资料带给 AI。" else "支持 2–8 个阶段；阶段说明会作为背景资料带给 AI，让模型理解当前阶段含义。", fontSize = 10.sp, color = Wx.Sub)
                 }
             },
             confirmButton = { TextButton(onClick = {
                 if (editAxisName.isBlank() || editAxisStages.size < 2 || editAxisStages.any { it.first.isBlank() }) {
-                    vm.show("请填写轴名称和所有阶段名称"); return@TextButton
+                    vm.show("请把阶段名称和每个阶段都填好"); return@TextButton
                 }
                 if (editingRelation && editAxisStages.size != 5) { vm.show("感情阶段固定 5 个阶段"); return@TextButton }
-                val trainingPayload = if (editingTraining) axisObject(editAxisName, editAxisStages)
-                    else if (trainingAxis?.custom == true) axisObject(trainingAxis.name, trainingAxis.stages.map { it.name to it.desc })
-                    else axisObject(axisName, trainingStages.map { it to "" })
-                val heartPayload = if (editingHeart) axisObject(editAxisName, editAxisStages)
-                    else if (heartAxis?.custom == true) axisObject(heartAxis.name, heartAxis.stages.map { it.name to it.desc })
-                    else axisObject(heartAxisName, heartStages.map { it to "" })
-                val relationPayload = if (editingRelation) axisObject(editAxisName, editAxisStages)
-                    else if (relationAxis?.custom == true) axisObject(relationAxis.name, relationAxis.stages.map { it.name to it.desc })
-                    else axisObject(relationAxisName, relationStagesDisplay.map { it to "" })
-                val guidePayload = if (editingGuide) axisObject(editAxisName, editAxisStages)
-                    else if (guideAxis?.custom == true) axisObject(guideAxis.name, guideAxis.stages.map { it.name to it.desc })
-                    else axisObject(guideAxisName, guideStages.map { it to "" })
+                val editedStages = editAxisStages.map { GrowthAxisStageValue(it.first, it.second) }
+                val payload = GrowthStageMapping.buildAxesPayload(
+                    mappingAxes, editingKey, editAxisName, editedStages,
+                ).toJsonObject()
                 scope.launch {
-                    when (val r = vm.api.setGrowthAxes(cid, JSONObject().put("training", trainingPayload).put("heart", heartPayload).put("relation", relationPayload).put("guide", guidePayload))) {
-                        is ApiResult.Success -> { axisEditKey = null; vm.show("成长轴已保存"); reload() }
-                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                    when (val r = vm.api.setGrowthAxes(cid, payload)) {
+                        is ApiResult.Success -> { axisEditKey = null; vm.show("成长阶段已保存"); reload() }
+                        is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                     }
                 }
             }) { Text("保存", color = Wx.Green) } },
@@ -717,7 +738,7 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
                                     vm.show("关系已保存")
                                     reload()
                                 }
-                                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                             }
                         } finally {
                             relationSaving = false
@@ -735,7 +756,7 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
         WxAlertDialog(
             onDismissRequest = { ageEditOpen = false },
             containerColor = Color.White,
-            title = { Text("角色年龄") },
+            title = { Text("她的年龄") },
             text = {
                 Column {
                     WxTextField(
@@ -747,7 +768,7 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
                     )
                     Text(
                         if (ageEditText.toIntOrNull()?.let { it in 1..17 } == true)
-                            "未满 18 岁：只使用非深度内容，深度内容开关会锁定关闭。"
+                            "未满 18 岁：只使用普通内容，深度内容开关会锁住、不能打开。"
                         else "改回 18 岁及以上不会自动打开深度内容，需要你手动开启。",
                         fontSize = 11.sp, color = Wx.Sub,
                         modifier = Modifier.padding(top = 8.dp),
@@ -765,7 +786,7 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
                                 vm.show("年龄已保存")
                                 reload()
                             }
-                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                         }
                     }
                 }) { Text("保存", color = Wx.Green) }
@@ -785,11 +806,11 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
         ModalBottomSheet(onDismissRequest = { showTraining = false }, containerColor = Color(0xFFF7F7F7)) {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp).padding(bottom = 22.dp)) {
-                Text("手动推进一次${axisName}", fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
+                Text("记录一次她的变化", fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
                     color = Wx.Text, modifier = Modifier.fillMaxWidth())
-                Text("记录“她因为你的话或行为，真的变了”", fontSize = 11.sp, color = Wx.Sub,
+                Text("记下她因为你说的话或做的事真的变了", fontSize = 11.sp, color = Wx.Sub,
                     modifier = Modifier.padding(bottom = 6.dp))
-                Text("目标字段", fontSize = 12.sp, color = Wx.Sub)
+                Text("目标项目", fontSize = 12.sp, color = Wx.Sub)
                 Row(Modifier.padding(vertical = 4.dp).horizontalScroll(rememberScrollState())) {
                     GrowthFields.forEach { (key, label) ->
                         Surface(shape = RoundedCornerShape(14.dp),
@@ -833,7 +854,7 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
                         }
                     }
                 }
-                Text("关系不够会打回（关系门槛）；碰到锁定锚点会打回（锚点锁定）；被拒也会留下记录。",
+                Text("关系还不够时不会通过；碰到锁住的固定设定也不会通过；没通过也会留下记录。",
                     fontSize = 10.5.sp, color = Wx.Sub, modifier = Modifier.padding(top = 8.dp))
                 Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = { showTraining = false }, modifier = Modifier.weight(1f)) { Text("取消") }
@@ -856,7 +877,7 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
                                         showTraining = false
                                         reload()
                                     }
-                                    is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                    is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                                 }
                                 submitting = false
                             }
@@ -869,40 +890,40 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
     }
 
     if (showReset) {
-        WxAlertDialog(onDismissRequest = { showReset = false }, title = { Text("重置人格？", color = Wx.Danger) },
-            text = { Text("会回到种子人格，并把「感情 / ${axisName}」阶段归回起点。\n\n聊天记录和记忆都会保留；旧人格版本仍留在成长时间线里，可以回滚找到。",
+        WxAlertDialog(onDismissRequest = { showReset = false }, title = { Text("重置性格？", color = Wx.Danger) },
+            text = { Text("会回到最初的设定，并把「感情 / ${axisName}」等阶段回到起点。\n\n聊天记录和记忆都会保留；旧版性格仍留在成长记录里，可以随时恢复。",
                 fontSize = 13.sp, color = Wx.Sub, lineHeight = 20.sp) },
             confirmButton = { TextButton(onClick = {
                 showReset = false
                 scope.launch {
                     when (val r = vm.api.resetGrowth(cid)) {
-                        is ApiResult.Success -> { vm.show("人格已重置"); reload() }
-                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                        is ApiResult.Success -> { vm.show("性格已重置"); reload() }
+                        is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                     }
                 }
             }) { Text("确认重置", color = Wx.Danger) } },
             dismissButton = { TextButton(onClick = { showReset = false }) { Text("取消", color = Wx.Sub) } })
     }
     if (showBranch) {
-        WxAlertDialog(onDismissRequest = { showBranch = false }, title = { Text("另存人格分支？") },
-            text = { Text("会复制：种子人格、当前人格快照、感情阶段、${axisName}阶段、剧情时间。\n不会复制：聊天记录、记忆、世界书、${axisName}事件历史。",
+        WxAlertDialog(onDismissRequest = { showBranch = false }, title = { Text("另存一份性格设定？") },
+            text = { Text("会复制：角色初稿、当前性格、关系阶段、${axisName}阶段和剧情时间。\n不会复制：聊天记录、记忆、背景设定和阶段事件记录。",
                 fontSize = 13.sp, color = Wx.Sub, lineHeight = 20.sp) },
             confirmButton = { TextButton(onClick = {
                 showBranch = false
                 scope.launch {
                     when (val r = vm.api.branchGrowth(cid)) {
                         is ApiResult.Success -> {
-                            val o = JSONObject(r.body); vm.show("已创建分支：${o.optString("name")}")
+                            val o = JSONObject(r.body); vm.show("已创建新分支：${o.optString("name")}")
                         }
-                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                        is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                     }
                 }
-            }) { Text("创建分支", color = Wx.Green) } },
+            }) { Text("创建新分支", color = Wx.Green) } },
             dismissButton = { TextButton(onClick = { showBranch = false }) { Text("取消", color = Wx.Sub) } })
     }
     if (showDelete) {
         WxAlertDialog(onDismissRequest = { showDelete = false }, title = { Text("删除角色？", color = Wx.Danger) },
-            text = { Text("将永久删除「$charName」以及聊天、世界书、记忆、人格和成长数据，无法恢复。", fontSize = 13.sp, color = Wx.Sub, lineHeight = 20.sp) },
+            text = { Text("会永久删除「$charName」，以及她的聊天、背景设定、记忆、性格和成长记录，之后不能恢复。", fontSize = 13.sp, color = Wx.Sub, lineHeight = 20.sp) },
             confirmButton = { TextButton(onClick = {
                 showDelete = false
                 scope.launch {
@@ -923,7 +944,7 @@ private fun GrowthContent(vm: AppViewModel, nav: NavHostController, cid: String)
                             vm.show("已删除角色「$charName」")
                             nav.navigate(Routes.CHARACTERS) { popUpTo(Routes.CHARACTERS) { inclusive = false }; launchSingleTop = true }
                         }
-                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                        is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                     }
                 }
             }) { Text("永久删除", color = Wx.Danger) } },

@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -36,7 +38,7 @@ fun ExamplesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
         scope.launch {
             when (val r = vm.api.examples(cid)) {
                 is ApiResult.Success -> { items.clear(); items.addAll(Models.dialogueExamples(r.body)); loaded = true }
-                is ApiResult.Failure -> { loaded = true; vm.show("${r.code}: ${r.message}") }
+                is ApiResult.Failure -> { loaded = true; vm.show("${userErrorText(r.code, r.message)}") }
             }
         }
     }
@@ -56,7 +58,7 @@ fun ExamplesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     if (o.sortOrder != i) {
                         when (val r = vm.api.updateExample(cid, o.id, sortOrder = i)) {
                             is ApiResult.Success -> Unit
-                            is ApiResult.Failure -> { vm.show("${r.code}: ${r.message}"); break }
+                            is ApiResult.Failure -> { vm.show("${userErrorText(r.code, r.message)}"); break }
                         }
                     }
                 }
@@ -78,7 +80,7 @@ fun ExamplesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
             try {
                 when (val r = vm.api.updateExample(cid, o.id, enabled = checked)) {
                     is ApiResult.Success -> Unit
-                    is ApiResult.Failure -> { vm.show("${r.code}: ${r.message}"); reload() }
+                    is ApiResult.Failure -> { vm.show("${userErrorText(r.code, r.message)}"); reload() }
                 }
             } finally {
                 toggling = false
@@ -92,7 +94,7 @@ fun ExamplesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
         }
     }) { modifier ->
         Column(modifier.fillMaxSize().background(Wx.Bg)) {
-            Text("只示范角色怎么说话，不是已经发生过的剧情，不会当成事实或记忆。建议 3–4 段、每段 2–4 句，用「」写台词。总量约 1000 字，超出按顺序裁掉后面的。",
+            Text("只示范角色平时怎么说话，不是已经发生过的剧情，不会当成事实或记忆。建议 3–4 段、每段 2–4 句，用「」写台词。总共约 1000 字，超出时会先去掉后面的部分。",
                 fontSize = 10.5.sp, color = Wx.Sub, lineHeight = 16.sp,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
             LazyColumn(
@@ -174,7 +176,7 @@ fun ExamplesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     WxTextField(
                         value = content, onValueChange = { content = it.take(200000) },
                         label = { Text("对话内容", fontSize = 12.sp) }, minLines = 6,
-                        placeholder = { Text("用「」写角色台词，可带少量动作描写", fontSize = 12.sp, color = Wx.Sub) },
+                        placeholder = { Text("用「」写她说的话，可以带少量动作描写", fontSize = 12.sp, color = Wx.Sub) },
                         modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                     )
                 }
@@ -186,7 +188,7 @@ fun ExamplesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                         else vm.api.updateExample(cid, editing!!.id, title = title.trim(), content = content)
                         when (r) {
                             is ApiResult.Success -> { showEditor = false; vm.show("已保存"); reload() }
-                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                         }
                     }
                 }) { Text("保存", color = Wx.Green) }
@@ -209,7 +211,7 @@ fun ExamplesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     scope.launch {
                         when (val r = vm.api.deleteExample(cid, del.id)) {
                             is ApiResult.Success -> { vm.show("已删除"); reload() }
-                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                         }
                     }
                 }) { Text("删除", color = Wx.Danger) }

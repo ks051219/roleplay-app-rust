@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -17,6 +19,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavHostController
 import com.dragon.roleplay.core.ApiResult
+import com.dragon.roleplay.data.Character
 import com.dragon.roleplay.data.GrowthState
 import com.dragon.roleplay.data.Models
 import com.dragon.roleplay.data.PersonaChange
@@ -31,7 +34,7 @@ private val FieldLabels = mapOf(
     "goals" to "目标", "knowledge_limits" to "知识边界", "*" to "整体",
 )
 private val OriginLabels = mapOf(
-    "seed" to "种子", "observed" to "观察", "trained" to "训练", "self_grown" to "自发",
+    "seed" to "初始设定", "observed" to "相处中看到", "trained" to "相处中形成", "self_grown" to "自己慢慢变化",
 )
 private val FieldOrder = listOf("traits", "values", "fears", "habits", "speech_style",
     "boundaries", "relationships", "goals", "knowledge_limits")
@@ -39,24 +42,60 @@ private val FieldOrder = listOf("traits", "values", "fears", "habits", "speech_s
 private val ChangeKindLabels = mapOf(
     "added" to "新增", "created" to "新增",
     "updated" to "更新", "modified" to "更新",
-    "superseded" to "替代",
-    "deprecated" to "废弃",
+    "superseded" to "替换",
+    "deprecated" to "不再使用",
     "removed" to "移除", "deleted" to "删除",
-    "rolled_back" to "回滚",
-    "rebuilt" to "重算",
+    "rolled_back" to "恢复",
+    "rebuilt" to "重新整理",
     "status_changed" to "状态变化",
     "merged" to "合并",
 )
 private val StatusLabels = mapOf(
-    "observed" to "观察中", "locked" to "已锁定", "inferred" to "推断",
-    "deprecated" to "已废弃", "active" to "生效中", "archived" to "已归档",
-    "superseded" to "已被替代", "resolved" to "已裁决", "pending" to "待定",
-    "seed" to "种子", "missing" to "缺失",
+    "observed" to "观察中", "locked" to "已锁住", "inferred" to "推断",
+    "deprecated" to "不再使用", "active" to "生效中", "archived" to "已收起",
+    "superseded" to "已被替换", "resolved" to "已确认", "pending" to "待定",
+    "seed" to "初始设定", "missing" to "没找到",
 )
 
 private fun originLabel(o: String): String = OriginLabels[o] ?: o
 private fun fieldLabel(f: String): String = FieldLabels[f] ?: f
 private fun changeKindLabel(k: String): String = ChangeKindLabels[k] ?: k.ifBlank { "变化" }
+
+/** 把后端人格变化 reason 转成用户能读懂的中文说明；未知值统一给中性兜底。 */
+internal fun personaReasonText(reason: String): String {
+    val key = reason.trim()
+    return when {
+        key == "new_persona_item" || key == "persona_item_added" || key == "item_added" ->
+            "聊天里出现了新的稳定表现，系统自动记入性格设定"
+        key == "item_removed" || key == "persona_item_removed" -> "这项表现缺少新的依据，系统自动淡出"
+        key == "evidence_threshold_met" -> "聊天依据积累够了，从推断变为已观察"
+        key == "evidence_below_threshold" -> "近期依据不足，从已观察退回推断"
+        key == "evidence_insufficient_or_superseded" -> "依据不足或被新的表现替换"
+        key == "status_reactivated" -> "重新有了依据"
+        key == "anchor_locked" -> "设为固定设定"
+        key == "locked_anchor_changed" -> "固定设定被解开或改写"
+        key == "value_display_updated" -> "同一性格条目的措辞自动调整"
+        key == "conflict_superseded_by_higher_score" || key == "superseded" -> "被更有依据的新说法替换"
+        key == "persona_rebuild" -> "你点了重新整理，按记忆重新生成"
+        key.startsWith("rollback_to_version_") -> "恢复到旧版本"
+        key == "rebuild_item_added" -> "重新整理性格时新加入的表现"
+        key == "rebuild_item_removed" -> "重新整理性格时移除的表现"
+        key == "rollback_item_added" -> "恢复旧版本后新加入的表现"
+        key == "rollback_item_removed" -> "恢复旧版本后移除的表现"
+        key == "reset_item_added" -> "重置性格后新加入的表现"
+        key == "reset_item_removed" -> "重置性格后移除的表现"
+        key == "stale_item_added" -> "清理过时内容时新加入的表现"
+        key == "stale_item_removed" -> "清理过时内容时移除的表现"
+        key == "evidence_merged_or_filtered" -> "重复或多余的依据已合并、过滤"
+        key == "confidence_updated" -> "这条表现的可信程度有更新"
+        key == "origin_updated" -> "这条表现的来源标记有更新"
+        key == "stale_evidence" -> "依据随时间变旧，可信程度已下调"
+        key == "stale_expired" -> "长期没有新依据，已收起为过时表现"
+        key == "initial_profile" -> "根据初始设定生成性格"
+        key == "status_changed" -> "这条表现的状态发生变化"
+        else -> "系统根据聊天记录自动更新"
+    }
+}
 private fun statusLabel(s: String): String = if (s.isBlank()) "未知" else (StatusLabels[s] ?: s)
 private fun fieldLine(field: String, text: String): String {
     val label = fieldLabel(field)
@@ -64,7 +103,7 @@ private fun fieldLine(field: String, text: String): String {
 }
 private fun timeText(s: String): String = s.take(16).replace('T', ' ')
 private fun apiErrorText(r: ApiResult): String = when (r) {
-    is ApiResult.Failure -> "${r.code}: ${r.message}"
+    is ApiResult.Failure -> "${userErrorText(r.code, r.message)}"
     is ApiResult.Success -> "HTTP ${r.status}"
 }
 private fun personaValueText(item: PersonaItem): String =
@@ -91,18 +130,18 @@ internal fun changeValueLine(c: PersonaChange): String {
         }
         "added", "created" -> (new ?: old)?.let { "新增：$it" } ?: "（无值变化）"
         "removed", "deleted" -> old?.let { "移除：$it" } ?: "（无值变化）"
-        "deprecated" -> old?.let { "旧值：$it" } ?: "（无值变化）"
+        "deprecated" -> old?.let { "不再使用：$it" } ?: "（无值变化）"
         "rolled_back" -> when {
-            old != null && new != null -> "从 $old 回滚到 $new"
-            old != null -> "从 $old 回滚"
-            new != null -> "回滚到 $new"
-            else -> "（无版本信息）"
+            old != null && new != null -> "从 $old 恢复到 $new"
+            old != null -> "从 $old 恢复"
+            new != null -> "恢复到 $new"
+            else -> "（没有旧版信息）"
         }
         "rebuilt" -> when {
-            old != null && new != null -> "从 $old 重算为 $new"
-            old != null -> "重算 $old"
-            new != null -> "重算为 $new"
-            else -> "（无版本信息）"
+            old != null && new != null -> "从 $old 重新整理为 $new"
+            old != null -> "重新整理 $old"
+            new != null -> "重新整理为 $new"
+            else -> "（没有旧版信息）"
         }
         // 未知 kind 只展示类型标签，不使用旧值/新值暗示发生了替换。
         else -> "（无值变化）"
@@ -219,35 +258,35 @@ private fun PersonaChangeEvidence(change: PersonaChange) {
     val memoryIds = change.evidenceMemoryIds.filter { it.isNotBlank() }
     if (change.evidence.isNotEmpty()) {
         change.evidence.forEach { ev ->
-            val content = ev.content.ifBlank { ev.memoryId.ifBlank { "暂无证据详情" } }
+            val content = ev.content.ifBlank { ev.memoryId.ifBlank { "还没有依据详情" } }
             Text(
-                "证据：$content", fontSize = 12.sp, color = Wx.Text, lineHeight = 17.sp,
+                "依据：$content", fontSize = 12.sp, color = Wx.Text, lineHeight = 17.sp,
                 modifier = Modifier.padding(top = 2.dp),
             )
             val turns = ev.sourceTurns.filter { it.isNotBlank() }.ifEmpty { changeTurns }
             val meta = buildString {
-                append("证据状态：").append(statusLabel(ev.status))
-                if (turns.isNotEmpty()) append(" · 来源轮次：").append(turns.joinToString("、"))
+                append("依据情况：").append(statusLabel(ev.status))
+                if (turns.isNotEmpty()) append(" · 来自哪次对话：").append(turns.joinToString("、"))
             }
             Text(meta, fontSize = 11.sp, color = Wx.Sub, lineHeight = 16.sp)
         }
     } else if (memoryIds.isNotEmpty()) {
         Text(
-            "证据记忆：${memoryIds.joinToString("、")}",
+            "依据的记忆：${memoryIds.joinToString("、")}",
             fontSize = 12.sp, color = Wx.Sub, lineHeight = 17.sp,
             modifier = Modifier.padding(top = 2.dp),
         )
         if (changeTurns.isNotEmpty()) {
             Text(
-                "来源轮次：${changeTurns.joinToString("、")}",
+                "来自哪次对话：${changeTurns.joinToString("、")}",
                 fontSize = 11.sp, color = Wx.Sub, lineHeight = 16.sp,
             )
         }
     } else {
-        Text("暂无证据详情", fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.padding(top = 2.dp))
+        Text("还没有依据详情", fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.padding(top = 2.dp))
         if (changeTurns.isNotEmpty()) {
             Text(
-                "来源轮次：${changeTurns.joinToString("、")}",
+                "来自哪次对话：${changeTurns.joinToString("、")}",
                 fontSize = 11.sp, color = Wx.Sub, lineHeight = 16.sp,
             )
         }
@@ -262,7 +301,7 @@ private fun PersonaChangeCard(change: PersonaChange, showEvidence: Boolean) {
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
-                fieldLabel(change.field).ifBlank { "未标明字段" }, fontSize = 12.sp, color = Wx.Sub,
+                fieldLabel(change.field).ifBlank { "还没标明是哪一项" }, fontSize = 12.sp, color = Wx.Sub,
                 modifier = Modifier.weight(1f),
             )
             Surface(shape = RoundedCornerShape(10.dp), color = changeKindColor(change.kind)) {
@@ -278,7 +317,7 @@ private fun PersonaChangeCard(change: PersonaChange, showEvidence: Boolean) {
         )
         if (change.reason.isNotBlank()) {
             Text(
-                "原因：${change.reason}", fontSize = 12.sp, color = Wx.Sub, lineHeight = 17.sp,
+                "原因：${personaReasonText(change.reason)}", fontSize = 12.sp, color = Wx.Sub, lineHeight = 17.sp,
                 modifier = Modifier.padding(top = 3.dp),
             )
         }
@@ -318,7 +357,7 @@ private fun PersonaCompareSection(
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
-                "与当前版本对比", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text,
+                "与当前这版对比", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text,
                 modifier = Modifier.weight(1f),
             )
             TextButton(onClick = onCompare, enabled = !loading) {
@@ -333,11 +372,11 @@ private fun PersonaCompareSection(
             }
         }
         Text(
-            "v$selectedVersion → 当前 v$currentVersion · 只读取，不修改数据",
+            "第 $selectedVersion 版 → 当前第 $currentVersion 版 · 只读取，不修改数据",
             fontSize = 11.sp, color = Wx.Sub,
         )
         Text(
-            "按「字段 + 归一化值」精确匹配；未匹配项只列为新增或移除，不推断「旧值→新值」。",
+            "按内容是否一致来对应两版；对不上的只列为新增或移除，不猜测原来是改成了什么。",
             fontSize = 11.sp, color = Wx.Sub, lineHeight = 16.sp,
         )
         val state = compare
@@ -353,22 +392,22 @@ private fun PersonaCompareSection(
                 if (diff != null) {
                     if (diff.isEmpty) {
                         Text(
-                            "两版人格条目与状态一致", fontSize = 12.sp, color = Wx.Sub,
+                            "两版性格条目和状态一致", fontSize = 12.sp, color = Wx.Sub,
                             modifier = Modifier.padding(top = 6.dp),
                         )
                     } else {
                         val fromV = if (state.fromVersion > 0) state.fromVersion else selectedVersion
                         val toV = if (state.toVersion > 0) state.toVersion else currentVersion
                         PersonaDiffGroup(
-                            "新增（当前 v$toV 有、选中 v$fromV 没有）", Wx.Green,
+                            "新增（当前第 $toV 版有、选中第 $fromV 版没有）", Wx.Green,
                             diff.added.map { fieldLine(it.field, personaValueText(it)) },
                         )
                         PersonaDiffGroup(
-                            "移除（选中 v$fromV 有、当前 v$toV 没有）", Wx.Danger,
+                            "移除（选中第 $fromV 版有、当前第 $toV 版没有）", Wx.Danger,
                             diff.removed.map { fieldLine(it.field, personaValueText(it)) },
                         )
                         PersonaDiffGroup(
-                            "状态变化（字段 + 归一化值相同，仅状态不同）", Wx.Purple,
+                            "状态变化（内容相同，状态不同）", Wx.Purple,
                             diff.statusChanged.map {
                                 fieldLine(
                                     it.field,
@@ -406,13 +445,13 @@ private fun PersonaVersionDialog(
     onClose: () -> Unit,
 ) {
     val dismissAction: @Composable (() -> Unit)? = if (isCurrent) null else {
-        { TextButton(onClick = onRollback) { Text("回滚到此版本", fontSize = 13.sp, color = Wx.Blue) } }
+        { TextButton(onClick = onRollback) { Text("恢复到这一版", fontSize = 13.sp, color = Wx.Blue) } }
     }
     WxAlertDialog(
         onDismissRequest = onClose,
         title = {
             Text(
-                "人格 v${target.version}" + if (isCurrent) " · 当前" else "",
+                "第 ${target.version} 版性格设定" + if (isCurrent) " · 当前" else "",
                 fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Wx.Text,
             )
         },
@@ -424,13 +463,13 @@ private fun PersonaVersionDialog(
                 )
                 if (loading) {
                     Text(
-                        "正在加载版本详情…", fontSize = 13.sp, color = Wx.Sub,
+                        "正在加载这一版的详情…", fontSize = 13.sp, color = Wx.Sub,
                         modifier = Modifier.padding(top = 12.dp),
                     )
                 } else {
                     if (error != null) {
                         Text(
-                            "版本详情加载失败：$error", fontSize = 12.sp, color = Wx.Danger,
+                            "这一版的详情加载失败：$error", fontSize = 12.sp, color = Wx.Danger,
                             lineHeight = 17.sp, modifier = Modifier.padding(top = 8.dp),
                         )
                         TextButton(onClick = onReload) { Text("重试", fontSize = 12.sp, color = Wx.Blue) }
@@ -438,7 +477,7 @@ private fun PersonaVersionDialog(
                     if (profile != null) {
                         if (isCurrent) {
                             Text(
-                                "这是当前版本", fontSize = 11.sp, color = Wx.Sub,
+                                "这是当前这一版", fontSize = 11.sp, color = Wx.Sub,
                                 modifier = Modifier.padding(top = 8.dp),
                             )
                         } else {
@@ -451,23 +490,23 @@ private fun PersonaVersionDialog(
                             )
                         }
                         Text(
-                            "本版变化记录（${profile.changes.size}）", fontSize = 13.sp,
+                            "这一版的改动记录（${profile.changes.size}）", fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold, color = Wx.Text,
                             modifier = Modifier.padding(top = 12.dp),
                         )
                         if (profile.changes.isEmpty()) {
                             Text(
-                                "这个版本没有记录变化详情", fontSize = 12.sp, color = Wx.Sub,
+                                "这一版没有改动详情", fontSize = 12.sp, color = Wx.Sub,
                                 modifier = Modifier.padding(top = 4.dp),
                             )
                         } else {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    "共 ${profile.changes.size} 条变化", fontSize = 11.sp, color = Wx.Sub,
+                                    "共 ${profile.changes.size} 处改动", fontSize = 11.sp, color = Wx.Sub,
                                     modifier = Modifier.weight(1f),
                                 )
                                 TextButton(onClick = onToggleEvidence) {
-                                    Text(if (showEvidence) "收起证据" else "展开证据", fontSize = 11.sp, color = Wx.Blue)
+                                    Text(if (showEvidence) "收起依据" else "展开依据", fontSize = 11.sp, color = Wx.Blue)
                                 }
                             }
                             profile.changes.forEach { c -> PersonaChangeCard(c, showEvidence) }
@@ -501,6 +540,7 @@ fun PersonaScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     var compareState by remember(cid) { mutableStateOf<PersonaCompareState?>(null) }
     var compareLoading by remember(cid) { mutableStateOf(false) }
     var compareToken by remember(cid) { mutableStateOf(0) }
+    var characterInfo by remember(cid) { mutableStateOf<Character?>(null) }
     val scope = rememberCoroutineScope()
 
     fun closeDetail() {
@@ -527,13 +567,17 @@ fun PersonaScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     }
 
     suspend fun reload() {
+        when (val r = vm.api.character(cid)) {
+            is ApiResult.Success -> characterInfo = Models.character(r.body)
+            is ApiResult.Failure -> Unit
+        }
         when (val r = vm.api.persona(cid)) {
             is ApiResult.Success -> {
                 val p = Models.persona(r.body)
                 version = p.version
                 items.clear(); items.addAll(p.items)
             }
-            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
         }
         when (val r = vm.api.personaProfiles(cid)) {
             is ApiResult.Success -> { profiles.clear(); profiles.addAll(Models.profileMetas(r.body)) }
@@ -560,7 +604,7 @@ fun PersonaScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
             is ApiResult.Failure -> {
                 detailError = apiErrorText(r)
                 detailLoading = false
-                vm.show("${r.code}: ${r.message}")
+                vm.show("${userErrorText(r.code, r.message)}")
             }
         }
     }
@@ -577,7 +621,7 @@ fun PersonaScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
             if (curResult is ApiResult.Failure) {
                 compareState = PersonaCompareState(error = apiErrorText(curResult))
                 compareLoading = false
-                vm.show("${curResult.code}: ${curResult.message}")
+                vm.show("${userErrorText(curResult.code, curResult.message)}")
                 return@launch
             }
             val oldResult = vm.api.personaProfile(target.id)
@@ -585,7 +629,7 @@ fun PersonaScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
             if (oldResult is ApiResult.Failure) {
                 compareState = PersonaCompareState(error = apiErrorText(oldResult))
                 compareLoading = false
-                vm.show("${oldResult.code}: ${oldResult.message}")
+                vm.show("${userErrorText(oldResult.code, oldResult.message)}")
                 return@launch
             }
             val curProfile = Models.persona((curResult as ApiResult.Success).body)
@@ -603,20 +647,20 @@ fun PersonaScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     Column(Modifier.fillMaxSize().background(Wx.Bg)) {
         Row(Modifier.fillMaxWidth().height(48.dp).background(Wx.Bg), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = { nav.popBackStack() }) { Text("‹", fontSize = 30.sp, color = Wx.Text) }
-            Text("人格", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Wx.Text,
+            Text("她的性格", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Wx.Text,
                 modifier = Modifier.weight(1f))
-            Text("v$version", fontSize = 13.sp, color = Wx.Sub, modifier = Modifier.padding(end = 12.dp))
+            Text("第 $version 版", fontSize = 13.sp, color = Wx.Sub, modifier = Modifier.padding(end = 12.dp))
             TextButton(onClick = {
                 scope.launch {
                     when (val r = vm.api.personaRebuild(cid)) {
-                        is ApiResult.Success -> { vm.show("已重算人格"); reload() }
-                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                        is ApiResult.Success -> { vm.show("已重新整理性格"); reload() }
+                        is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                     }
                 }
-            }) { Text("重算", fontSize = 12.sp, color = Wx.Blue) }
+            }) { Text("重新整理", fontSize = 12.sp, color = Wx.Blue) }
         }
         Row(Modifier.fillMaxWidth().background(Color.White)) {
-            listOf("当前人格", "成长时间线").forEachIndexed { i, label ->
+            listOf("当前性格", "修改记录").forEachIndexed { i, label ->
                 Column(
                     Modifier.weight(1f).clickable { tab = i }.padding(vertical = 9.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -628,8 +672,33 @@ fun PersonaScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 }
             }
         }
+        Text(
+            "这里的性格表现是系统根据聊天记忆自动整理的，不是你手填的；觉得不对，可以到「修改记录」恢复到旧版，或点右上「重新整理」；最初的设定可以设为固定设定。",
+            fontSize = 11.sp, color = Wx.Sub, lineHeight = 16.sp,
+            modifier = Modifier.fillMaxWidth().background(Wx.Bg)
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+        )
         if (tab == 0) {
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(12.dp)) {
+                characterInfo?.let { info ->
+                    if (info.creator.isNotBlank() || info.characterVersion.isNotBlank() ||
+                        info.tags.isNotEmpty() || info.creatorNotes.isNotBlank()) {
+                        Column(Modifier.fillMaxWidth().background(Color.White, RoundedCornerShape(10.dp)).padding(12.dp)) {
+                            Text("角色资料", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
+                            Text("作者：${info.creator.ifBlank { "未填写" }} · 版本：${info.characterVersion.ifBlank { "未填写" }}",
+                                fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.padding(top = 6.dp))
+                            Text("标签：${info.tags.joinToString("、").ifBlank { "未填写" }}",
+                                fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.padding(top = 4.dp))
+                            if (info.creatorNotes.isNotBlank()) {
+                                Text("作者备注（只在资料里显示，不参与对话）", fontSize = 12.sp, color = Wx.Sub,
+                                    modifier = Modifier.padding(top = 8.dp))
+                                Text(info.creatorNotes, fontSize = 12.sp, color = Wx.Text,
+                                    lineHeight = 18.sp, modifier = Modifier.padding(top = 4.dp))
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                    }
+                }
                 val active = items.filter { it.status != "deprecated" }
                 val grouped = active.groupBy { it.field }
                 val order = FieldOrder + grouped.keys.filter { it !in FieldOrder }
@@ -668,9 +737,9 @@ fun PersonaScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                         }
                         HorizontalDivider(color = Wx.Line)
                     }
-                    if (active.isEmpty()) Text("还没有人格条目", fontSize = 12.sp, color = Wx.Sub)
+                    if (active.isEmpty()) Text("还没有性格条目", fontSize = 12.sp, color = Wx.Sub)
                 }
-                Text("锚点管理", fontSize = 12.sp, color = Wx.Sub,
+                Text("固定设定管理", fontSize = 12.sp, color = Wx.Sub,
                     modifier = Modifier.padding(top = 12.dp, bottom = 5.dp, start = 2.dp))
                 Column(Modifier.fillMaxWidth().background(Color.White, RoundedCornerShape(10.dp)).padding(12.dp)) {
                     val seedItems = items.filter { it.origin == "seed" && it.status != "deprecated" }
@@ -682,12 +751,12 @@ fun PersonaScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                                 if (p.status == "locked") anchorTarget = p to false
                                 else anchorTarget = p to true
                             }) {
-                                Text(if (p.status == "locked") "解锁" else "设为锚点", fontSize = 12.sp, color = Wx.Blue)
+                                Text(if (p.status == "locked") "解开" else "设为固定", fontSize = 12.sp, color = Wx.Blue)
                             }
                         }
                     }
-                    if (seedItems.isEmpty()) Text("没有种子条目可设为锚点", fontSize = 12.sp, color = Wx.Sub)
-                    Text("锚点默认锁定，成长推进改不动；解锁后可被改写，也可以随时重新锁定。",
+                    if (seedItems.isEmpty()) Text("没有初始设定条目可设为固定设定", fontSize = 12.sp, color = Wx.Sub)
+                    Text("固定设定默认锁住，成长进度改不动；解开后可能会变，也可以随时重新锁上。",
                         fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(top = 4.dp))
                 }
             }
@@ -700,7 +769,7 @@ fun PersonaScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                                 Modifier.weight(1f).clickable { openDetail(p) }.padding(vertical = 3.dp),
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text("v${p.version}", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Wx.Text)
+                                    Text("第 ${p.version} 版", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Wx.Text)
                                     if (p.version == version) {
                                         Text(
                                             "当前", fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
@@ -709,25 +778,25 @@ fun PersonaScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                                     }
                                 }
                                 Text(
-                                    "${p.itemCount} 条 · ${timeText(p.createdAt).ifBlank { "时间未知" }} · ${p.changeCount} 处变化",
+                                    "${p.itemCount} 条 · ${timeText(p.createdAt).ifBlank { "时间未知" }} · ${p.changeCount} 处改动",
                                     fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(top = 1.dp),
                                 )
                                 Text(
-                                    "查看变化详情 ›", fontSize = 11.sp, color = Wx.Blue,
+                                    "查看改动详情 ›", fontSize = 11.sp, color = Wx.Blue,
                                     modifier = Modifier.padding(top = 1.dp),
                                 )
                             }
                             if (p.version != version) {
                                 TextButton(onClick = { rollbackTarget = p.version }) {
-                                    Text("回滚到此版本", fontSize = 12.sp, color = Wx.Blue)
+                                    Text("恢复到这一版", fontSize = 12.sp, color = Wx.Blue)
                                 }
                             }
                         }
                         HorizontalDivider(color = Wx.Line)
                     }
-                    if (profiles.isEmpty()) Text("还没有版本记录", fontSize = 12.sp, color = Wx.Sub)
+                    if (profiles.isEmpty()) Text("还没有修改记录", fontSize = 12.sp, color = Wx.Sub)
                 }
-                Text("回滚会在成长时间线中新建一个版本，并保留全部旧版本历史。",
+                Text("恢复会在修改记录中新建一版，并保留全部旧版记录。",
                     fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(8.dp, 8.dp))
             }
         }
@@ -759,39 +828,39 @@ fun PersonaScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     val rt = rollbackTarget
     if (rt != null) {
         WxAlertDialog(onDismissRequest = { rollbackTarget = null },
-            title = { Text("回滚到人格 v$rt？") },
-            text = { Text("确认后会以人格 v$rt 的内容新建一个版本；当前人格 v$version 和全部旧版本历史都会保留在成长时间线里。",
+            title = { Text("恢复到第 $rt 版？") },
+            text = { Text("确认后会以第 $rt 版性格设定的内容新建一版；当前第 $version 版和全部旧版记录都会保留在修改记录里。",
                 fontSize = 13.sp, color = Wx.Sub, lineHeight = 20.sp) },
             confirmButton = { TextButton(onClick = {
                 rollbackTarget = null
                 scope.launch {
                     when (val r = vm.api.personaRollback(cid, rt)) {
-                        is ApiResult.Success -> { vm.show("已回滚到 v$rt"); reload() }
-                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                        is ApiResult.Success -> { vm.show("已恢复到第 $rt 版"); reload() }
+                        is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                     }
                 }
-            }) { Text("确认回滚", color = Wx.Green) } },
+            }) { Text("确认恢复", color = Wx.Green) } },
             dismissButton = { TextButton(onClick = { rollbackTarget = null }) { Text("取消", color = Wx.Sub) } })
     }
     val at = anchorTarget
     if (at != null) {
         val (item, locked) = at
         WxAlertDialog(onDismissRequest = { anchorTarget = null },
-            title = { Text(if (locked) "设为锚点「${item.value}」？" else "解锁锚点「${item.value}」？") },
-            text = { Text(if (locked) "设为锚点后会锁定，成长推进改不动它；可在人格页随时解锁。"
-                else "解锁后，这个性格可以被成长推进改写。\n\n已经发生的成长不会被抹掉，但后续可能向别的方向发展。你随时可以在人格页重新锁定它。",
+            title = { Text(if (locked) "设为固定设定「${item.value}」？" else "解开固定设定「${item.value}」？") },
+            text = { Text(if (locked) "设为固定设定后会锁住，成长进度改不动它；可在性格页随时解开。"
+                else "解开后，这个性格可以被成长进度改写。\n\n已经发生的成长不会被抹掉，但后续可能向别的方向发展。你随时可以在性格页重新锁住它。",
                 fontSize = 13.sp, color = Wx.Sub, lineHeight = 20.sp) },
             confirmButton = { TextButton(onClick = {
                 anchorTarget = null
                 val currentAnchors = growth?.anchors?.size ?: 0
-                if (locked && currentAnchors >= 9) { vm.show("最多 9 个锚点"); return@TextButton }
+                if (locked && currentAnchors >= 9) { vm.show("最多 9 条固定设定"); return@TextButton }
                 scope.launch {
                     when (val r = vm.api.setAnchor(cid, item.field, item.value, locked)) {
-                        is ApiResult.Success -> { vm.show(if (locked) "已锁定为锚点" else "已解锁"); reload() }
-                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                        is ApiResult.Success -> { vm.show(if (locked) "已锁住为固定设定" else "已解开"); reload() }
+                        is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                     }
                 }
-            }) { Text(if (locked) "锁定" else "解锁", color = if (locked) Wx.Green else Wx.Danger) } },
+            }) { Text(if (locked) "锁住" else "解开", color = if (locked) Wx.Green else Wx.Danger) } },
             dismissButton = { TextButton(onClick = { anchorTarget = null }) { Text("取消", color = Wx.Sub) } })
     }
 }

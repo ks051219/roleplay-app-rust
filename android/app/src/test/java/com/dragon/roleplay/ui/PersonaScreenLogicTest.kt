@@ -143,13 +143,13 @@ class PersonaScreenLogicTest {
 
     @Test
     fun changeValueLine_confirmedKinds_keepAgreedSemantics() {
-        assertEquals("生效中 → 已废弃", changeValueLine(change("status_changed", "active", "deprecated")))
-        assertEquals("缺失 → 已锁定", changeValueLine(change("status_changed", "missing", "locked")))
-        assertEquals("mystery → 缺失", changeValueLine(change("status_changed", "mystery", "missing")))
+        assertEquals("生效中 → 不再使用", changeValueLine(change("status_changed", "active", "deprecated")))
+        assertEquals("没找到 → 已锁住", changeValueLine(change("status_changed", "missing", "locked")))
+        assertEquals("mystery → 没找到", changeValueLine(change("status_changed", "mystery", "missing")))
         assertEquals("新增：冲动", changeValueLine(change("added", newValue = "冲动")))
         assertEquals("移除：冷静", changeValueLine(change("removed", oldValue = "冷静")))
-        assertEquals("旧值：冷静", changeValueLine(change("deprecated", oldValue = "冷静")))
-        assertEquals("从 v1 回滚到 v2", changeValueLine(change("rolled_back", "v1", "v2")))
-        assertEquals("从 v1 重算为 v2", changeValueLine(change("rebuilt", "v1", "v2")))
+        assertEquals("不再使用：冷静", changeValueLine(change("deprecated", oldValue = "冷静")))
+        assertEquals("从 v1 恢复到 v2", changeValueLine(change("rolled_back", "v1", "v2")))
+        assertEquals("从 v1 重新整理为 v2", changeValueLine(change("rebuilt", "v1", "v2")))
     }
 }

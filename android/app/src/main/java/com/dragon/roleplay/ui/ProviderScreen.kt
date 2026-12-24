@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -52,7 +54,42 @@ import org.json.JSONObject
 private data class KeyTarget(val kind: String, val name: String, val env: String, val configured: Boolean)
 private data class ModelPickerState(val kind: String, val name: String, val models: List<String>)
 
-private fun channelLabel(c: String) = if (c == "main") "主通道" else "抽取通道"
+private fun channelLabel(c: String) = if (c == "main") "聊天用的 AI" else "后台整理用的 AI"
+
+/** 试聊结果：成功/失败都只显示中文，不暴露 chat:true、http_401、connect_error 等内部标签。 */
+private fun providerTestFailureText(errorCode: String, statusCode: Int): String {
+    val code = errorCode.trim().lowercase()
+    val status = code.removePrefix("http_").toIntOrNull() ?: statusCode
+    return when {
+        code == "connect_error" || code == "network_error" ->
+            "连不上 AI 服务，请检查服务地址和网络后再试。"
+        code == "model_not_configured" ->
+            "还没填写模型名称：请到「设置 → AI 服务设置」检查模型名称后再试。"
+        code == "bad_response" || code == "upstream_bad_response" || code.isEmpty() ->
+            "AI 没有返回可用内容，请检查模型名称和服务地址后重试。"
+        code.startsWith("http_") -> when (status) {
+            401 -> "AI 服务拒绝了请求：API Key 不对或已失效，请检查后重试。"
+            403 -> "AI 服务拒绝了请求：没有权限使用这个模型或服务，请检查后重试。"
+            429 -> "AI 服务拒绝了请求：额度不足或被限流，请稍后再试或检查额度。"
+            404 -> "AI 服务没有找到这个模型或接口，请检查模型名称和服务地址后重试。"
+            in 400..499 -> "AI 服务拒绝了请求：可能是模型名称或设置不对，请检查后重试。"
+            in 500..599 -> "AI 服务暂时出了问题，请稍后再试或换一个模型。"
+            else -> "AI 服务没有返回可用内容，请检查设置后再试。"
+        }
+        else -> userErrorText(code, null).takeUnless { it == "请求没有成功，请稍后再试。" }
+            ?: "AI 服务没有返回可用内容，请检查设置后再试。"
+    }
+}
+
+private fun providerTestMessage(body: String): String {
+    val o = runCatching { JSONObject(body) }.getOrNull()
+        ?: return "聊天测试失败：没有返回可用内容，请检查设置后再试。"
+    if (o.optBoolean("ok", false)) return "聊天测试成功，可以正常使用。"
+    val rawCode = o.optString("error_code")
+    val code = if (rawCode == "null") "" else rawCode.trim()
+    val status = o.optInt("status_code", 0)
+    return "聊天测试失败：${providerTestFailureText(code, status)}"
+}
 
 /** 备用站候选：除当前档案外的其它已存在档案；已选但当前列表缺失的名称也保留，便于取消引用。 */
 internal fun fallbackCandidatesFor(allNames: List<String>, selfName: String?, selected: List<String>): List<String> {
@@ -79,7 +116,7 @@ internal fun toggleFallbackProfile(
 
 /** 备用站展示文案：空显示「无备用站」，否则按选择顺序显示「备用：A → B」。 */
 internal fun fallbackSummaryText(fallbacks: List<String>): String =
-    if (fallbacks.isEmpty()) "无备用站" else "备用：${fallbacks.joinToString(" → ")}"
+    if (fallbacks.isEmpty()) "无备用 AI 服务" else "备用 AI 服务：${fallbacks.joinToString(" → ")}"
 
 /** 中转站档案与双通道配置：应用内可添加/更换 key 与选择模型；key 只发给服务器保存，不回显。 */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -105,7 +142,7 @@ fun ProviderScreen(vm: AppViewModel, nav: NavHostController) {
                 profiles.clear(); profiles.addAll(Models.profiles(r.body))
                 active = Models.activeProfiles(r.body)
             }
-            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
         }
         loading = false
     }
@@ -117,10 +154,10 @@ fun ProviderScreen(vm: AppViewModel, nav: NavHostController) {
             when (r) {
                 is ApiResult.Success -> {
                     val ms = Models.models(r.body)
-                    if (ms.isEmpty()) vm.show("没拉到模型，可在编辑里手填 default_model")
+                    if (ms.isEmpty()) vm.show("没读到模型列表，可以在编辑里手动填写模型名称")
                     else picker = ModelPickerState(kind, name, ms)
                 }
-                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
             }
         }
     }
@@ -132,14 +169,14 @@ fun ProviderScreen(vm: AppViewModel, nav: NavHostController) {
                     else vm.api.updateProviderProfile(name, body)
             when (r) {
                 is ApiResult.Success -> { vm.show("已切换到 $model"); picker = null; reload() }
-                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
             }
         }
     }
 
     PageScaffold("AI 服务设置", vm, nav) { padding ->
         Column(padding.fillMaxSize().background(Wx.Bg).padding(horizontal = 12.dp)) {
-            Text("你在应用里填的 key 会直接发给服务器保存（不回显、不落手机本地）；也可以留空沿用服务器环境变量。",
+            Text("你填的 API Key 会交给服务器保存，手机上不回显、也不保存；留空就使用服务器原来的配置。",
                 fontSize = 11.sp, color = Wx.Sub, lineHeight = 16.sp, modifier = Modifier.padding(top = 8.dp))
             Row(Modifier.padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
@@ -150,21 +187,21 @@ fun ProviderScreen(vm: AppViewModel, nav: NavHostController) {
                 Button(onClick = { creating = true }, shape = RoundedCornerShape(8.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Wx.Green),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)) {
-                    Text("＋ 新建模型", fontSize = 13.sp)
+                    Text("＋ 新建 AI 服务", fontSize = 13.sp)
                 }
             }
             LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(bottom = 16.dp)) {
-                item { ProvSection("当前通道") }
+                item { ProvSection("当前设置") }
                 items(channels, key = { it.channel }) { c ->
                     Column(Modifier.fillMaxWidth().background(Color.White, RoundedCornerShape(14.dp)).padding(12.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("${channelLabel(c.channel)} · ${c.channel}", fontSize = 14.sp,
+                            Text(channelLabel(c.channel), fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold, color = Wx.Text, modifier = Modifier.weight(1f))
-                            if (c.apiKeyConfigured) ProvTag("已配置 key", Wx.GreenSoft, Wx.GreenDark)
-                            else ProvTag("未配置 key", Color(0xFFFFECEC), Wx.Danger)
+                            if (c.apiKeyConfigured) ProvTag("已填 API Key", Wx.GreenSoft, Wx.GreenDark)
+                            else ProvTag("还没填 API Key", Color(0xFFFFECEC), Wx.Danger)
                         }
-                        Text("已绑定档案：${c.profile ?: "未绑定"}", fontSize = 11.5.sp, color = Wx.Sub,
+                        Text("使用配置：${c.profile ?: "未绑定"}", fontSize = 11.5.sp, color = Wx.Sub,
                             modifier = Modifier.padding(top = 3.dp))
                         val boundFallback = profiles.firstOrNull { it.name == c.profile }?.fallbackProfiles
                             ?: c.fallbackProfiles
@@ -174,29 +211,29 @@ fun ProviderScreen(vm: AppViewModel, nav: NavHostController) {
                             fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 5.dp))
                         Text("${c.type} · ${c.baseUrl}", fontSize = 11.sp, color = Wx.Sub,
                             maxLines = 1, modifier = Modifier.padding(top = 2.dp))
-                        Text("密钥变量：${c.apiKeyEnv}", fontSize = 11.sp, color = Wx.Sub)
+                        Text("保存名称：${c.apiKeyEnv}", fontSize = 11.sp, color = Wx.Sub)
                         Row(Modifier.padding(top = 8.dp).horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             SmallAction("换模型") { openModels("channel", c.channel) }
-                            SmallAction(if (c.apiKeyConfigured) "更换 key" else "填 key") {
+                            SmallAction(if (c.apiKeyConfigured) "改 API Key" else "填 API Key") {
                                 keyTarget = KeyTarget("channel", c.channel, c.apiKeyEnv, c.apiKeyConfigured)
                             }
                             SmallAction("编辑") { editingChannel = c }
-                            SmallAction("测聊天") {
+                            SmallAction("试聊一句") {
                                 scope.launch {
                                     when (val r = vm.api.testProvider(c.channel, "chat")) {
-                                        is ApiResult.Success -> vm.show("chat: " + Models.message(r.body, "ok") + " / " + Models.message(r.body, "error_code"))
-                                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                        is ApiResult.Success -> vm.show(providerTestMessage(r.body))
+                                        is ApiResult.Failure -> vm.show("聊天测试失败：${userErrorText(r.code, r.message)}")
                                     }
                                 }
                             }
                         }
                     }
                 }
-                item { ProvSection("模型（${profiles.size}）") }
+                item { ProvSection("AI 服务（${profiles.size}）") }
                 if (profiles.isEmpty()) {
                     item {
-                        Text("还没有模型。点「新建模型」，填入地址、模型和密钥。",
+                        Text("还没有 AI 服务。点「新建 AI 服务」，填入地址、模型和 API Key。",
                             fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.padding(vertical = 10.dp))
                     }
                 }
@@ -205,47 +242,47 @@ fun ProviderScreen(vm: AppViewModel, nav: NavHostController) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(p.name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text,
                                 modifier = Modifier.weight(1f))
-                            if (active["main"] == p.name) ProvTag("main", Wx.GreenSoft, Wx.GreenDark)
-                            if (active["extractor"] == p.name) ProvTag("extractor", Wx.GreenSoft, Wx.GreenDark)
+                            if (active["main"] == p.name) ProvTag("聊天用的 AI", Wx.GreenSoft, Wx.GreenDark)
+                            if (active["extractor"] == p.name) ProvTag("后台整理用的 AI", Wx.GreenSoft, Wx.GreenDark)
                         }
                         Row(Modifier.padding(top = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text("模型：${p.defaultModel}", fontSize = 13.sp, color = Wx.Text,
+                            Text("模型名称：${p.defaultModel}", fontSize = 13.sp, color = Wx.Text,
                                 fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
-                            if (p.apiKeyConfigured) ProvTag("已配置 key", Wx.GreenSoft, Wx.GreenDark)
-                            else ProvTag("未配置 key", Color(0xFFFFECEC), Wx.Danger)
+                            if (p.apiKeyConfigured) ProvTag("已填 API Key", Wx.GreenSoft, Wx.GreenDark)
+                            else ProvTag("还没填 API Key", Color(0xFFFFECEC), Wx.Danger)
                         }
                         Text("${p.type} · ${p.baseUrl}", fontSize = 11.sp, color = Wx.Sub, maxLines = 1)
-                        Text("密钥变量：${p.apiKeyEnv} · 超时 ${p.timeoutS}s", fontSize = 11.sp, color = Wx.Sub)
+                        Text("保存名称：${p.apiKeyEnv} · 等待上限 ${p.timeoutS} 秒", fontSize = 11.sp, color = Wx.Sub)
                         Text(fallbackSummaryText(p.fallbackProfiles), fontSize = 11.sp, color = Wx.Sub,
                             modifier = Modifier.padding(top = 2.dp))
                         Row(Modifier.padding(top = 8.dp).horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            SmallAction("设为 main", accent = true) {
+                            SmallAction("设为聊天用", accent = true) {
                                 scope.launch {
                                     when (val r = vm.api.selectProviderProfile("main", p.name)) {
-                                        is ApiResult.Success -> { vm.show("main 已切换到 ${p.name}"); reload() }
-                                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                        is ApiResult.Success -> { vm.show("已把 ${p.name} 设为聊天用的 AI"); reload() }
+                                        is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                                     }
                                 }
                             }
-                            SmallAction("设为 extractor", accent = true) {
+                            SmallAction("设为后台整理用", accent = true) {
                                 scope.launch {
                                     when (val r = vm.api.selectProviderProfile("extractor", p.name)) {
-                                        is ApiResult.Success -> { vm.show("extractor 已切换到 ${p.name}"); reload() }
-                                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                        is ApiResult.Success -> { vm.show("已把 ${p.name} 设为后台整理用的 AI"); reload() }
+                                        is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                                     }
                                 }
                             }
                             SmallAction("换模型") { openModels("profile", p.name) }
-                            SmallAction(if (p.apiKeyConfigured) "更换 key" else "填 key") {
+                            SmallAction(if (p.apiKeyConfigured) "改 API Key" else "填 API Key") {
                                 keyTarget = KeyTarget("profile", p.name, p.apiKeyEnv, p.apiKeyConfigured)
                             }
                             SmallAction("编辑") { editingProfile = p }
-                            SmallAction("测聊天") {
+                            SmallAction("试聊一句") {
                                 scope.launch {
                                     when (val r = vm.api.testProviderProfile(p.name, "chat")) {
-                                        is ApiResult.Success -> vm.show("chat: " + Models.message(r.body, "ok") + " / " + Models.message(r.body, "error_code"))
-                                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                        is ApiResult.Success -> vm.show(providerTestMessage(r.body))
+                                        is ApiResult.Failure -> vm.show("聊天测试失败：${userErrorText(r.code, r.message)}")
                                     }
                                 }
                             }
@@ -290,9 +327,9 @@ fun ProviderScreen(vm: AppViewModel, nav: NavHostController) {
                 .padding(horizontal = 16.dp).padding(bottom = 20.dp)) {
                 WxSheetHeader("添加 API Key",
                     (if (kt.kind == "channel") channelLabel(kt.name) else kt.name) +
-                        " · 变量名 ${kt.env}" +
-                        if (kt.configured) "（已配置，保存会覆盖）" else "")
-                Text("key 只发给服务器并存在服务器本机，不回显、不保存在手机。",
+                        " · 名称 ${kt.env}" +
+                        if (kt.configured) "（已经填过，保存会覆盖原来的）" else "")
+                Text("API Key 只保存在服务器上，手机上不回显、也不保存。",
                     fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(top = 8.dp, bottom = 4.dp))
                 WxField("API Key", keyText, { keyText = it }, placeholder = "sk-…",
                     visualTransformation = PasswordVisualTransformation(), fitLabel = false)
@@ -302,11 +339,11 @@ fun ProviderScreen(vm: AppViewModel, nav: NavHostController) {
                             val r = if (kt.kind == "channel") vm.api.clearChannelKey(kt.name)
                                     else vm.api.clearProfileKey(kt.name)
                             when (r) {
-                                is ApiResult.Success -> { vm.show("已清除应用内保存的 key"); keyTarget = null; reload() }
-                                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                is ApiResult.Success -> { vm.show("已清除 API Key"); keyTarget = null; reload() }
+                                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                             }
                         }
-                    }) { Text("清除应用内保存的 key", fontSize = 12.sp, color = Wx.Danger) }
+                    }) { Text("清除服务器上保存的 API Key", fontSize = 12.sp, color = Wx.Danger) }
                 }
                 WxSheetButtons(saveEnabled = keyText.isNotBlank() && !working, onCancel = { keyTarget = null }, onSave = {
                     working = true
@@ -315,8 +352,8 @@ fun ProviderScreen(vm: AppViewModel, nav: NavHostController) {
                         val r = if (kt.kind == "channel") vm.api.setChannelKey(kt.name, key)
                                 else vm.api.setProfileKey(kt.name, key)
                         when (r) {
-                            is ApiResult.Success -> { vm.show("key 已保存到服务器"); keyTarget = null; reload() }
-                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                            is ApiResult.Success -> { vm.show("API Key 已保存到服务器"); keyTarget = null; reload() }
+                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                         }
                         working = false
                     }
@@ -329,8 +366,8 @@ fun ProviderScreen(vm: AppViewModel, nav: NavHostController) {
     val del = deleting
     if (del != null) {
         WxAlertDialog(onDismissRequest = { deleting = null }, containerColor = Color.White,
-            title = { Text("删除模型「${del.name}」？", fontSize = 16.sp) },
-            text = { Text("删除后，绑定到它的通道需要重新选择档案；已保存的 key 仍留在服务器密钥文件里。",
+            title = { Text("删除 AI 服务「${del.name}」？", fontSize = 16.sp) },
+            text = { Text("删除后，用到它的地方需要重新选择；保存的 API Key 仍留在服务器上。",
                 fontSize = 13.sp, color = Wx.Sub, lineHeight = 20.sp) },
             confirmButton = { TextButton(onClick = {
                 deleting = null
@@ -338,8 +375,8 @@ fun ProviderScreen(vm: AppViewModel, nav: NavHostController) {
                     when (val r = vm.api.deleteProviderProfile(del.name)) {
                         is ApiResult.Success -> { vm.show("已删除 ${del.name}"); reload() }
                         is ApiResult.Failure -> vm.show(
-                            if (r.status == 409) "删除冲突（409）：它可能正在使用，或被其它档案设为备用站，请先取消引用。${r.message}"
-                            else "${r.code}: ${r.message}"
+                            if (r.status == 409) "暂时不能删除：这套 AI 服务可能正在使用，或被设为备用。请先取消使用后再删。${userErrorText(r.code, r.message)}"
+                            else "${userErrorText(r.code, r.message)}"
                         )
                     }
                 }
@@ -775,7 +812,7 @@ private fun EditorSegmented(type: String, onChange: (String) -> Unit) {
             .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        listOf("openai" to "OpenAI", "anthropic" to "Anthropic").forEach { (value, label) ->
+        listOf("openai" to "OpenAI", "anthropic" to "Anthropic 接口（当前暂不支持）").forEach { (value, label) ->
             val selected = type == value
             Row(
                 Modifier.weight(1f).fillMaxHeight()
@@ -980,9 +1017,9 @@ private fun FallbackPickerDialog(
                     ),
             ) {
         EditorSheetHeader(
-            title = "选择备用站",
+            title = "选择备用 AI 服务",
             badge = null,
-            subtitle = "最多 ${MAX_PROVIDER_FALLBACKS} 个 · 按点选顺序作为切换顺序",
+            subtitle = "最多 ${MAX_PROVIDER_FALLBACKS} 个 · 你点选的先后就是尝试顺序",
         )
         Column(
             Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
@@ -994,11 +1031,11 @@ private fun FallbackPickerDialog(
             ) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                        Text("已选备用站", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
+                        Text("已选备用", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
                         Spacer(Modifier.width(6.dp))
                         EditorBadge("${selected.size}/${MAX_PROVIDER_FALLBACKS}", Wx.GreenSoft, Wx.GreenDark)
                     }
-                    Text(if (selected.isEmpty()) "未选择" else "按顺序切换", fontSize = 11.5.sp, color = Wx.Sub)
+                    Text(if (selected.isEmpty()) "还没选" else "按顺序尝试", fontSize = 11.5.sp, color = Wx.Sub)
                 }
                 Spacer(Modifier.height(7.dp))
                 FlowRow(
@@ -1009,7 +1046,7 @@ private fun FallbackPickerDialog(
                     if (selected.isEmpty()) {
                         Surface(shape = RoundedCornerShape(999.dp), color = Wx.ChipBg) {
                             Text(
-                                "0/${MAX_PROVIDER_FALLBACKS}，未选择", fontSize = 12.sp, color = Wx.Sub,
+                                "0/${MAX_PROVIDER_FALLBACKS}，还没选", fontSize = 12.sp, color = Wx.Sub,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                             )
                         }
@@ -1026,8 +1063,8 @@ private fun FallbackPickerDialog(
             ) {
                 if (candidates.isEmpty()) {
                     Text(
-                        if (isNew) "还没有其它已保存的档案；保存后可再编辑添加备用站。"
-                        else "没有其它已保存的档案可选。",
+                        if (isNew) "还没有其他已保存的 AI 服务；保存后可以再回来添加备用。"
+                        else "还没有其他已保存的 AI 服务可选。",
                         fontSize = 12.sp, color = Wx.Sub, lineHeight = 18.sp,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                     )
@@ -1094,7 +1131,7 @@ private fun FallbackPickerDialog(
                 }
             }
             Text(
-                "仅列出当前档案以外的已保存档案", fontSize = 11.sp, color = Wx.Sub,
+                "只列出这套以外的已保存 AI 服务", fontSize = 11.sp, color = Wx.Sub,
                 modifier = Modifier.padding(start = 2.dp, top = 8.dp),
             )
         }
@@ -1137,9 +1174,9 @@ private fun ChannelEditor(vm: AppViewModel, c: ProviderChannel, onClose: (Boolea
                     is ApiResult.Success -> {
                         val ms = Models.models(r.body)
                         localModels.clear(); localModels.addAll(ms)
-                        if (ms.isEmpty()) vm.show("没拉到模型，可手填")
+                        if (ms.isEmpty()) vm.show("没读到模型列表，可以手动填写")
                     }
-                    is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                    is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                 }
             } finally {
                 fetching = false
@@ -1159,9 +1196,9 @@ private fun ChannelEditor(vm: AppViewModel, c: ProviderChannel, onClose: (Boolea
     ) {
         Column(Modifier.fillMaxWidth().fillMaxHeight(0.92f).imePadding()) {
             EditorSheetHeader(
-                title = "${channelLabel(c.channel)}设置（AI 服务）",
+                title = "${channelLabel(c.channel)} 设置",
                 badge = null,
-                subtitle = "留空的密钥不会改动",
+                subtitle = "留空的 API Key 不会改动",
             )
             Column(
                 Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
@@ -1174,14 +1211,14 @@ private fun ChannelEditor(vm: AppViewModel, c: ProviderChannel, onClose: (Boolea
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         EditorField(
-                            label = "服务地址", value = baseUrl, onValueChange = { baseUrl = it },
+                            label = "服务地址（AI 服务的网址）", value = baseUrl, onValueChange = { baseUrl = it },
                             placeholder = "例如 https://api.deepseek.com",
                         )
                         EditorField(
                             label = "模型名称", value = model, onValueChange = { model = it },
                             trailingSlot = {
                                 EditorFetchButton(
-                                    text = if (fetching) "获取中…" else "获取模型",
+                                    text = if (fetching) "正在读取…" else "读取可用模型",
                                     enabled = true, loading = fetching, showIcon = !fetching,
                                     onClick = { fetchModels() },
                                 )
@@ -1190,14 +1227,14 @@ private fun ChannelEditor(vm: AppViewModel, c: ProviderChannel, onClose: (Boolea
                         ModelChips(localModels, model) { model = it }
                         EditorField(
                             label = "API Key", value = apiKey, onValueChange = { apiKey = it },
-                            placeholder = if (c.apiKeyConfigured) "已配置 · 留空不改" else "sk-…",
+                            placeholder = if (c.apiKeyConfigured) "已经填过 · 留空不改" else "sk-…",
                             visualTransformation = PasswordVisualTransformation(),
                             leading = { EditorLockGlyph() },
                             headerTrailing = {
                                 if (c.apiKeyConfigured) {
-                                    EditorBadge("已配置", Wx.GreenSoft, Wx.GreenDark, dotColor = Wx.Green)
+                                    EditorBadge("已填 API Key", Wx.GreenSoft, Wx.GreenDark, dotColor = Wx.Green)
                                 } else {
-                                    EditorBadge("未配置", EditorDangerSoft, Wx.Danger, dotColor = Wx.Danger)
+                                    EditorBadge("还没填 API Key", EditorDangerSoft, Wx.Danger, dotColor = Wx.Danger)
                                 }
                             },
                         )
@@ -1206,49 +1243,49 @@ private fun ChannelEditor(vm: AppViewModel, c: ProviderChannel, onClose: (Boolea
                             onValueChange = { timeout = it.filter { ch -> ch.isDigit() || ch == '.' } },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                             trailingText = "秒", isError = timeoutError,
-                            supportingText = if (timeoutError) "等待超时需填正数秒" else null,
+                            supportingText = if (timeoutError) "等待时间要填正数秒" else null,
                         )
                     }
                 }
                 EditorCard {
                     Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)) {
                         EditorSwitchRow(
-                            title = "边生成边显示", inlineSubtitle = "流式输出",
+                            title = "边写边显示", inlineSubtitle = "流式输出",
                             checked = stream, onCheckedChange = { stream = it },
                         )
                         EditorSwitchRow(
-                            title = "关闭深度思考", subtitle = "Hy4 Flash 等默认思考的模型",
+                            title = "不让模型先思考", subtitle = "有些模型默认会先想一遍",
                             help = "开启后直接回答，不显示推理过程",
                             checked = thinkingDisabled, onCheckedChange = { thinkingDisabled = it },
                         )
                     }
                 }
                 EditorAdvancedCard(expanded = advanced, onToggle = { advanced = !advanced }) {
-                    EditorField("密钥保存名称", keyEnv, { keyEnv = it })
+                    EditorField("保存名称（高级，一般不用改）", keyEnv, { keyEnv = it })
                     HorizontalDivider(Modifier.padding(top = 9.dp), color = Wx.ChipBg)
                     EditorSwitchRow(
-                        title = "模型支持结构化输出", subtitle = "按 JSON Schema 约束输出",
+                        title = "模型能按固定格式回答", subtitle = "结构化输出，JSON Schema",
                         checked = schema, onCheckedChange = { schema = it }, showDivider = true,
                     )
                     EditorSwitchRow(
-                        title = "使用新版输出长度参数", subtitle = "max_completion_tokens",
+                        title = "使用新版长度设置", subtitle = "max_completion_tokens",
                         checked = completion, onCheckedChange = { completion = it }, showDivider = true,
                     )
                     EditorSwitchRow(
-                        title = "显示思考过程（推理内容）", subtitle = "透传 reasoning 事件",
+                        title = "显示模型的思考过程（如果服务支持）", subtitle = "原样显示思考内容（reasoning）",
                         checked = reasoning, onCheckedChange = { reasoning = it }, showDivider = true,
                     )
                     EditorField(
-                        label = "附加请求头", value = headers, onValueChange = { headers = it },
+                        label = "额外请求设置（一般不用填）", value = headers, onValueChange = { headers = it },
                         placeholder = "X-Custom-Header: value\nX-Another-Header: value",
                         singleLine = false, minLines = 2,
                         headerTrailing = {
-                            Text("每行 名称: 值 · 不放密钥", fontSize = 11.5.sp, color = Wx.Sub)
+                            Text("每行“名称: 值”，不要放 API Key", fontSize = 11.5.sp, color = Wx.Sub)
                         },
                         modifier = Modifier.padding(top = 7.dp),
                     )
                     Text(
-                        "key 只存在服务器并优先于环境变量；安卓端不回显、不落本地。",
+                        "API Key 只存在服务器上，优先于服务器原来的配置；手机上不回显、也不保存。",
                         fontSize = 11.sp, lineHeight = 15.sp, color = Wx.Sub,
                         modifier = Modifier.padding(top = 9.dp),
                     )
@@ -1262,7 +1299,7 @@ private fun ChannelEditor(vm: AppViewModel, c: ProviderChannel, onClose: (Boolea
                     val t = timeout.toDoubleOrNull()
                     if (t == null || t <= 0) {
                         timeoutErrorShown = true
-                        vm.show("等待超时需填正数秒")
+                        vm.show("等待时间要填正数秒")
                         return@save
                     }
                     busy = true
@@ -1281,12 +1318,12 @@ private fun ChannelEditor(vm: AppViewModel, c: ProviderChannel, onClose: (Boolea
                                 val key = apiKey.trim()
                                 if (key.isNotEmpty()) {
                                     when (val kr = vm.api.setChannelKey(c.channel, key)) {
-                                        is ApiResult.Success -> { vm.show("配置与 key 已保存"); onClose(true) }
-                                        is ApiResult.Failure -> { vm.show("配置已存，key 失败：${kr.code}"); onClose(true) }
+                                        is ApiResult.Success -> { vm.show("已保存并填好 API Key"); onClose(true) }
+                                        is ApiResult.Failure -> { vm.show("配置已保存，但 API Key 没保存成功：${userErrorText(kr.code, kr.message)}"); onClose(true) }
                                     }
                                 } else { vm.show("已保存"); onClose(true) }
                             }
-                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                         }
                         busy = false
                     }
@@ -1340,7 +1377,7 @@ private fun ProfileEditor(
     val keyConfigured = p?.apiKeyConfigured == true
     val timeoutValue = timeout.toDoubleOrNull()
     val timeoutError = timeoutErrorShown && (timeoutValue == null || timeoutValue <= 0)
-    val typeSubtitle = if (type == "anthropic") "Anthropic 接口" else "OpenAI 兼容接口"
+    val typeSubtitle = if (type == "anthropic") "Anthropic 接口（当前暂不支持）" else "OpenAI 兼容接口（一般选这个）"
     val fallbackCandidates = remember(p?.name, existingNames) {
         fallbackCandidatesFor(existingNames, p?.name, p?.fallbackProfiles.orEmpty())
     }
@@ -1366,9 +1403,9 @@ private fun ProfileEditor(
                     is ApiResult.Success -> {
                         val ms = Models.models(r.body)
                         localModels.clear(); localModels.addAll(ms)
-                        if (ms.isEmpty()) vm.show("没拉到模型，可手填 default_model")
+                        if (ms.isEmpty()) vm.show("没读到模型列表，可以手动填写模型名称")
                     }
-                    is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                    is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                 }
             } finally {
                 fetching = false
@@ -1417,7 +1454,7 @@ private fun ProfileEditor(
                                 EditorSegmented(type = type) { type = it }
                             }
                             EditorField(
-                                label = "服务地址", value = baseUrl, onValueChange = { baseUrl = it },
+                                label = "服务地址（AI 服务的网址）", value = baseUrl, onValueChange = { baseUrl = it },
                                 placeholder = "例如 https://api.deepseek.com",
                             )
                             EditorField(
@@ -1426,9 +1463,9 @@ private fun ProfileEditor(
                                 trailingSlot = {
                                     EditorFetchButton(
                                         text = when {
-                                            isNew -> "保存后可获取"
-                                            fetching -> "获取中…"
-                                            else -> "获取模型"
+                                            isNew -> "保存后才能读取"
+                                            fetching -> "正在读取…"
+                                            else -> "读取可用模型"
                                         },
                                         enabled = !isNew, loading = fetching,
                                         showIcon = !isNew && !fetching,
@@ -1440,17 +1477,17 @@ private fun ProfileEditor(
                             EditorField(
                                 label = "API Key", value = apiKey, onValueChange = { apiKey = it },
                                 placeholder = when {
-                                    isNew -> "sk-…（只发给服务器保存）"
-                                    keyConfigured -> "已配置 · 留空不改"
+                                    isNew -> "sk-…（只交给服务器保存）"
+                                    keyConfigured -> "已经填过 · 留空不改"
                                     else -> "sk-…"
                                 },
                                 visualTransformation = PasswordVisualTransformation(),
                                 leading = { EditorLockGlyph() },
                                 headerTrailing = {
                                     if (keyConfigured) {
-                                        EditorBadge("已配置", Wx.GreenSoft, Wx.GreenDark, dotColor = Wx.Green)
+                                        EditorBadge("已填 API Key", Wx.GreenSoft, Wx.GreenDark, dotColor = Wx.Green)
                                     } else {
-                                        EditorBadge("未配置", EditorDangerSoft, Wx.Danger, dotColor = Wx.Danger)
+                                        EditorBadge("还没填 API Key", EditorDangerSoft, Wx.Danger, dotColor = Wx.Danger)
                                     }
                                 },
                             )
@@ -1459,18 +1496,18 @@ private fun ProfileEditor(
                                 onValueChange = { timeout = it.filter { ch -> ch.isDigit() || ch == '.' } },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                 trailingText = "秒", isError = timeoutError,
-                                supportingText = if (timeoutError) "等待超时需填正数秒" else null,
+                                supportingText = if (timeoutError) "等待时间要填正数秒" else null,
                             )
                         }
                     }
                     EditorCard {
                         Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)) {
                             EditorSwitchRow(
-                                title = "边生成边显示", inlineSubtitle = "流式输出",
+                                title = "边写边显示", inlineSubtitle = "流式输出",
                                 checked = stream, onCheckedChange = { stream = it },
                             )
                             EditorSwitchRow(
-                                title = "关闭深度思考", subtitle = "Hy4 Flash 等默认思考的模型",
+                                title = "不让模型先思考", subtitle = "有些模型默认会先想一遍",
                                 help = "开启后直接回答，不显示推理过程",
                                 checked = thinkingDisabled, onCheckedChange = { thinkingDisabled = it },
                             )
@@ -1484,7 +1521,7 @@ private fun ProfileEditor(
                             ) {
                                 Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        "备用站", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold,
+                                        "备用 AI 服务", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold,
                                         color = Wx.Text,
                                     )
                                     Spacer(Modifier.width(6.dp))
@@ -1497,7 +1534,7 @@ private fun ProfileEditor(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        "选择备用站", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold,
+                                        "选择备用 AI 服务", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold,
                                         color = Wx.GreenDark,
                                     )
                                     Spacer(Modifier.width(1.dp))
@@ -1512,7 +1549,7 @@ private fun ProfileEditor(
                                 if (selectedFallbacks.isEmpty()) {
                                     Surface(shape = RoundedCornerShape(999.dp), color = Wx.ChipBg) {
                                         Text(
-                                            "0/${MAX_PROVIDER_FALLBACKS}，未选择",
+                                            "0/${MAX_PROVIDER_FALLBACKS}，还没选",
                                             fontSize = 12.sp, color = Wx.Sub,
                                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                         )
@@ -1532,8 +1569,8 @@ private fun ProfileEditor(
                             }
                             if (fallbackCandidates.isEmpty()) {
                                 Text(
-                                    if (isNew) "还没有其它已保存的档案；保存后可再编辑添加备用站。"
-                                    else "没有其它已保存的档案可选。",
+                                    if (isNew) "还没有其他已保存的 AI 服务；保存后可以再回来添加备用。"
+                                    else "还没有其他已保存的 AI 服务可选。",
                                     fontSize = 11.5.sp, color = Wx.Sub, lineHeight = 16.sp,
                                     modifier = Modifier.padding(start = 2.dp, top = 6.dp),
                                 )
@@ -1541,31 +1578,31 @@ private fun ProfileEditor(
                         }
                     }
                     EditorAdvancedCard(expanded = advanced, onToggle = { advanced = !advanced }) {
-                        EditorField("密钥保存名称", keyEnv, { keyEnv = it })
+                        EditorField("保存名称（高级，一般不用改）", keyEnv, { keyEnv = it })
                         HorizontalDivider(Modifier.padding(top = 9.dp), color = Wx.ChipBg)
                         EditorSwitchRow(
-                            title = "模型支持结构化输出", subtitle = "按 JSON Schema 约束输出",
+                            title = "模型能按固定格式回答", subtitle = "结构化输出，JSON Schema",
                             checked = schema, onCheckedChange = { schema = it }, showDivider = true,
                         )
                         EditorSwitchRow(
-                            title = "使用新版输出长度参数", subtitle = "max_completion_tokens",
+                            title = "使用新版长度设置", subtitle = "max_completion_tokens",
                             checked = completion, onCheckedChange = { completion = it }, showDivider = true,
                         )
                         EditorSwitchRow(
-                            title = "显示思考过程（推理内容）", subtitle = "透传 reasoning 事件",
+                            title = "显示模型的思考过程（如果服务支持）", subtitle = "原样显示思考内容（reasoning）",
                             checked = reasoning, onCheckedChange = { reasoning = it }, showDivider = true,
                         )
                         EditorField(
-                            label = "附加请求头", value = headers, onValueChange = { headers = it },
+                            label = "额外请求设置（一般不用填）", value = headers, onValueChange = { headers = it },
                             placeholder = "X-Custom-Header: value\nX-Another-Header: value",
                             singleLine = false, minLines = 2,
                             headerTrailing = {
-                                Text("每行 名称: 值 · 不放密钥", fontSize = 11.5.sp, color = Wx.Sub)
+                                Text("每行“名称: 值”，不要放 API Key", fontSize = 11.5.sp, color = Wx.Sub)
                             },
                             modifier = Modifier.padding(top = 7.dp),
                         )
                         Text(
-                            "key 只存在服务器并优先于环境变量；安卓端不回显、不落本地。",
+                            "API Key 只存在服务器上，优先于服务器原来的配置；手机上不回显、也不保存。",
                             fontSize = 11.sp, lineHeight = 15.sp, color = Wx.Sub,
                             modifier = Modifier.padding(top = 9.dp),
                         )
@@ -1579,11 +1616,11 @@ private fun ProfileEditor(
                         val t = timeout.toDoubleOrNull()
                         if (t == null || t <= 0) {
                             timeoutErrorShown = true
-                            vm.show("等待超时需填正数秒")
+                            vm.show("等待时间要填正数秒")
                             return@save
                         }
                         if (isNew && name.isBlank()) {
-                            vm.show("名称不能为空")
+                            vm.show("请给这套 AI 服务起个名字")
                             return@save
                         }
                         busy = true
@@ -1611,12 +1648,12 @@ private fun ProfileEditor(
                                     if (key.isNotEmpty()) {
                                         val target = if (isNew) name.trim() else p!!.name
                                         when (val kr = vm.api.setProfileKey(target, key)) {
-                                            is ApiResult.Success -> { vm.show("已保存并设置 key"); onClose(true) }
-                                            is ApiResult.Failure -> { vm.show("配置已存，key 失败：${kr.code}"); onClose(true) }
+                                            is ApiResult.Success -> { vm.show("已保存并填好 API Key"); onClose(true) }
+                                            is ApiResult.Failure -> { vm.show("配置已保存，但 API Key 没保存成功：${userErrorText(kr.code, kr.message)}"); onClose(true) }
                                         }
                                     } else { vm.show("已保存"); onClose(true) }
                                 }
-                                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                             }
                             busy = false
                         }
@@ -1633,7 +1670,7 @@ private fun ProfileEditor(
             onToggle = { candidate ->
                 val picked = pickerDraft.contains(candidate)
                 if (!picked && pickerDraft.size >= MAX_PROVIDER_FALLBACKS) {
-                    vm.show("备用站最多选 ${MAX_PROVIDER_FALLBACKS} 个")
+                    vm.show("最多只能选 ${MAX_PROVIDER_FALLBACKS} 个备用")
                 } else {
                     val next = toggleFallbackProfile(pickerDraft.toList(), candidate)
                     pickerDraft.clear(); pickerDraft.addAll(next)

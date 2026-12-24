@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -7,6 +9,7 @@ import com.dragon.roleplay.core.ApiResult
 import com.dragon.roleplay.core.RoleplayLog
 import com.dragon.roleplay.core.SseClient
 import com.dragon.roleplay.core.SseEvent
+import com.dragon.roleplay.core.TokenStore
 import com.dragon.roleplay.data.Message
 import com.dragon.roleplay.data.MessageCache
 import com.dragon.roleplay.data.MessageReconciler
@@ -63,6 +66,9 @@ class ChatViewModel(
     val growth: StateFlow<GrowthState?> = _growth
     private val _stateSnapshot = MutableStateFlow<String?>(null)
     val stateSnapshot: StateFlow<String?> = _stateSnapshot
+    /** 状态快照请求进行中（首次/切换聊天/延迟刷新）；界面在无可用值时显示「同步中…」。 */
+    private val _stateLoading = MutableStateFlow(true)
+    val stateLoading: StateFlow<Boolean> = _stateLoading
     private val _historyLoaded = MutableStateFlow(false)
     val historyLoaded: StateFlow<Boolean> = _historyLoaded
     /** 当前消息窗口实际来自哪个 chat（普通聊天为 active_chat_id 或旧普通会话，舞台为 session_id）。 */
@@ -127,6 +133,8 @@ class ChatViewModel(
         }
         // 目标已变化：作废针对旧目标/未知目标的在途请求，由调用方随后调用的 loadStateSnapshot() 拉新目标。
         cancelPendingStateRequest()
+        // 旧快照被清掉时立即进入同步态，避免切换聊天瞬间闪出「暂无」；保留旧快照则继续展示已有值。
+        _stateLoading.value = _stateSnapshot.value == null
     }
 
     private var streamJob: Job? = null
@@ -135,6 +143,7 @@ class ChatViewModel(
     private var reconnectJob: Job? = null
     private var stateLoadJob: Job? = null
     private var stateLoadParams: StateSnapshotParams? = null
+    private var stateRefreshJob: Job? = null
     /** 状态快照请求令牌：旧响应不能覆盖更新的快照（含 SSE done 带回的快照）。 */
     private var stateRequestSeq = 0L
     /** 普通聊天最近一次成功快照实际所属的 chat（null 表示无聊天/未知），切换查看目标时用于判断旧快照能否保留。 */
@@ -175,6 +184,8 @@ class ChatViewModel(
                         // 新创建的 active 空舞台可能查不到：查不到保持 false，避免误判已结束。
                         if (current != null && current.status != "active") {
                             _stageEnded.value = true
+                            // 舞台已结束：同时取消尚未触发的状态延迟刷新，避免结束后继续请求。
+                            cancelStateRefresh()
                         }
                     }
                     is ApiResult.Failure -> Unit
@@ -275,12 +286,18 @@ class ChatViewModel(
         _latestLoading.value = false
     }
 
-    /** 作废在途状态快照请求：取消并递增令牌，旧响应不能再落地。 */
+    private fun cancelStateRefresh() {
+        stateRefreshJob?.cancel()
+        stateRefreshJob = null
+    }
+
+    /** 作废在途状态快照请求：取消并递增令牌，旧响应不能再落地；同时取消旧的延迟刷新。 */
     private fun cancelPendingStateRequest() {
         stateRequestSeq++
         stateLoadJob?.cancel()
         stateLoadJob = null
         stateLoadParams = null
+        cancelStateRefresh()
     }
 
     /**
@@ -307,6 +324,7 @@ class ChatViewModel(
         _regenerating.value = false
         _stateSnapshot.value = null
         stateSnapshotOwner = null
+        _stateLoading.value = false
         _historyLoaded.value = false
         _oldWindow.value = false
         _currentChatId.value = sessionId
@@ -343,6 +361,7 @@ class ChatViewModel(
         val requestId = ++stateRequestSeq
         stateLoadJob?.cancel()
         stateLoadParams = params
+        _stateLoading.value = true
         stateLoadJob = viewModelScope.launch {
             when (val r = root.api.getState(characterId, sessionId = params.sessionId, chatId = params.chatId)) {
                 is ApiResult.Success -> {
@@ -368,7 +387,10 @@ class ChatViewModel(
                                 hasChatIdField = hasChatIdField,
                                 serverChatId = serverChatId,
                             )
-                        ) return@launch
+                        ) {
+                            _stateLoading.value = false
+                            return@launch
+                        }
                         stateSnapshotOwner = StateSnapshotRules.ownerOf(
                             hasChatIdField = hasChatIdField,
                             serverChatId = serverChatId,
@@ -376,8 +398,12 @@ class ChatViewModel(
                         )
                     }
                     _stateSnapshot.value = body
+                    _stateLoading.value = false
                 }
-                is ApiResult.Failure -> Unit
+                is ApiResult.Failure -> {
+                    if (disposed || requestId != stateRequestSeq) return@launch
+                    _stateLoading.value = false
+                }
             }
         }
     }
@@ -411,7 +437,49 @@ class ChatViewModel(
             )
         }
         _stateSnapshot.value = raw
+        _stateLoading.value = false
     }
+
+    /**
+     * 回复完成后安排状态快照延迟刷新：后端抽取在 Done 之后于后台执行，稍后重新拉取当前 chat 的快照。
+     * 任务记录发起时的流/窗口/重连/缓存世代与 chat 目标；任一变化、进入只读窗口或页面关闭都停止，
+     * 避免旧 chat 的刷新覆盖新 chat；同一参数已有在途请求时 loadStateSnapshot 会复用，不并发重复请求。
+     */
+    private fun scheduleStateRefreshAfterDone(streamToken: Long) {
+        cancelStateRefresh()
+        val windowToken = windowRequestSeq
+        val reconnectToken = reconnectSeq
+        val cacheVersion = root.cache.clearVersion(characterId)
+        val target = _currentChatId.value
+        stateRefreshJob = viewModelScope.launch {
+            val startedAt = SystemClock.elapsedRealtime()
+            for (delayMs in StateRefreshPolicy.refreshDelaysMs) {
+                val remaining = delayMs - (SystemClock.elapsedRealtime() - startedAt)
+                if (remaining > 0) delay(remaining)
+                if (!stateRefreshStillValid(streamToken, windowToken, reconnectToken, cacheVersion, target)) {
+                    return@launch
+                }
+                loadStateSnapshot()
+            }
+        }
+    }
+
+    private fun stateRefreshStillValid(
+        streamToken: Long,
+        windowToken: Long,
+        reconnectToken: Long,
+        cacheVersion: Long,
+        target: String?,
+    ): Boolean = StateRefreshPolicy.canRefresh(
+        disposed = disposed,
+        streamMatches = streamToken == streamSeq,
+        windowMatches = windowToken == windowRequestSeq,
+        reconnectMatches = reconnectToken == reconnectSeq,
+        oldWindow = _oldWindow.value,
+        stageEnded = _stageEnded.value,
+        chatMatches = sessionId != null || _currentChatId.value == target,
+        cacheMatches = sessionId != null || cacheVersion == root.cache.clearVersion(characterId),
+    )
 
     fun loadGrowth() {
         if (disposed) return
@@ -677,8 +745,8 @@ class ChatViewModel(
                     _historyLoaded.value = false
                     _disconnected.value = true
                     errorSticky = false
-                    _error.value = "重连失败：${r.code}: ${r.message}"
-                    root.show("重连失败 ${r.code}: ${r.message}")
+                    _error.value = "重新连接失败：${userErrorText(r.code, r.message)}"
+                    root.show("重新连接失败：${userErrorText(r.code, r.message)}")
                 }
             }
         }
@@ -754,6 +822,7 @@ class ChatViewModel(
             return
         }
         val requestId = ++windowRequestSeq
+        cancelStateRefresh()
         locateJob?.cancel()
         loadLatestJob?.cancel()
         // 取消可能进行中的「查看最新」后，立即复位按钮状态；旧请求的 finally 因令牌不匹配不会再改动状态。
@@ -820,6 +889,7 @@ class ChatViewModel(
             return
         }
         val requestId = ++windowRequestSeq
+        cancelStateRefresh()
         locateJob?.cancel()
         loadLatestJob?.cancel()
         _latestLoading.value = true
@@ -888,7 +958,7 @@ class ChatViewModel(
                             return@launch
                         }
                         _latestLoading.value = false
-                        root.show("加载最新消息失败 ${r.code}: ${r.message}")
+                        root.show("加载最新消息失败：${userErrorText(r.code, r.message)}")
                         onDone(false)
                     }
                 }
@@ -901,6 +971,7 @@ class ChatViewModel(
     fun cancelLocate() {
         if (disposed) return
         windowRequestSeq++
+        cancelStateRefresh()
         cancelPostSendReconcile()
         locateJob?.cancel()
         locateJob = null
@@ -925,6 +996,10 @@ class ChatViewModel(
         }
         val content = text.trim()
         if (content.isEmpty() || _busy.value) return
+        if (TokenStore.isInsecureRemoteHttp(root.tokenStore.baseUrl)) {
+            root.show("远程服务器需要使用 HTTPS 地址，请把地址改成 https:// 开头。")
+            return
+        }
         clearPartialBuffer()
         _busy.value = true
         // 发送即锁定当前窗口：递增 windowRequestSeq 并取消在途 locate/loadLatest，
@@ -1039,14 +1114,8 @@ class ChatViewModel(
                             onSent?.invoke()
                             loadGrowth()
                             loadStateSnapshot()
-                            // 服务端的状态抽取已改到后台：刚取到的是「更新中」的快照，稍后再取几次让顶部状态栏跟上。
-                            viewModelScope.launch {
-                                for (delayMs in StateRefreshPolicy.refreshDelaysMs) {
-                                    delay(delayMs)
-                                    if (disposed) return@launch
-                                    loadStateSnapshot()
-                                }
-                            }
+                            // 服务端的状态抽取已改到后台：刚取到的是「更新中」的快照，稍后带令牌校验刷新让顶部状态栏跟上。
+                            scheduleStateRefreshAfterDone(streamToken)
                             // 记忆整理在本轮结束后于后台进行；稍后查一次有没有连续失败的记录，有则提示一次。
                             viewModelScope.launch {
                                 delay(EXTRACT_ALERT_CHECK_DELAY_MS)
@@ -1141,7 +1210,7 @@ class ChatViewModel(
                     if (cacheDeleted) {
                         root.show("聊天记录已清空")
                     } else {
-                        root.show("聊天记录已清空，但本地缓存清理失败")
+                        root.show("聊天记录已清空，但手机上的临时记录还没清掉")
                     }
                     onDone()
                 }
@@ -1193,6 +1262,7 @@ class ChatViewModel(
         currentCall = null
         _busy.value = false
         _regenerating.value = false
+        _stateLoading.value = false
         viewModelScope.cancel()
     }
 
@@ -1255,6 +1325,6 @@ internal object ChatWindowPolicy {
     fun locateFailureHint(code: String, message: String): String = when (code) {
         "message_not_found" -> "找不到这条历史消息，可能已被删除，或不在当前会话中"
         "chat_not_found" -> "找不到这条消息所属的会话，无法定位"
-        else -> "加载历史失败：$code: $message"
+        else -> "加载历史记录失败：${userErrorText(code, message)}"
     }
 }

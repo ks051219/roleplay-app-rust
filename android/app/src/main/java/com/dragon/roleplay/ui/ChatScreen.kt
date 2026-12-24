@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
@@ -121,6 +123,7 @@ fun ChatScreen(
     var stateText by remember { mutableStateOf<String?>(null) }
     val chat = remember(cid, theaterSessionId) { ChatViewModel(vm, cid, theaterSessionId) }
     val liveState by chat.stateSnapshot.collectAsState()
+    val stateLoading by chat.stateLoading.collectAsState()
     // 完整快照弹窗已打开时跟随当前快照刷新；快照被清空/目标切换等待新快照期间显示「暂无状态变量」，不残留旧 chat 文本。
     LaunchedEffect(chat, liveState) {
         if (stateText != null) stateText = liveState?.let(::formatStateJson) ?: ChatStateDisplay.EMPTY_DIALOG
@@ -198,6 +201,9 @@ fun ChatScreen(
     val visible: List<Message> = if (messages.isEmpty()) emptyList() else (visibleOwner?.visible ?: emptyList())
     val visibleSynced = visibleOwner != null &&
         (visibleOwner.messages === messages || visibleOwner.messages == messages)
+    // 普通聊天与小剧场共用：每条有效消息显示本地时间；跨天/超过 10 分钟/首条有效消息再插入居中分隔。
+    val messageTimeLabels = remember(visible, resumeTick) { ChatMessageTime.labels(visible) }
+    val messageTimeDividers = remember(visible, resumeTick) { ChatMessageTime.dividers(visible) }
     val quickReplies = vm.quickReplies[cid] ?: emptyList()
     // 导演备注按舞台 chatId 分开存本机；普通聊天为空且不加载。
     val directorNotes = remember(cid, theaterSessionId) { mutableStateListOf<DirectorNote>() }
@@ -266,17 +272,17 @@ fun ChatScreen(
                 val obj = runCatching { JSONObject(r.body) }.getOrNull()
                 val sid = obj?.optString("id").orEmpty()
                 if (sid.isBlank()) {
-                    vm.show("进入小剧场失败：未返回小剧场场次")
+                    vm.show("进入小剧场失败：没有拿到这次的内容，请再试一次")
                     return
                 }
                 val adjusted = obj?.optBoolean("style_adjusted", false) == true
                 val adjustedMsg = obj?.optString("style_adjusted_message").orEmpty().trim()
                 enterTheater(sid)
                 if (adjusted || adjustedMsg.isNotEmpty()) {
-                    vm.show(adjustedMsg.ifBlank { "小剧场风格已根据当前设置自动调整。" })
+                    vm.show(adjustedMsg.ifBlank { "小剧场风格已按当前设置调整。" })
                 }
             }
-            is ApiResult.Failure -> vm.show("进入小剧场失败：${r.message.ifBlank { r.code }}")
+            is ApiResult.Failure -> vm.show("进入小剧场失败：${userErrorText(r.code, r.message)}")
         }
     }
 
@@ -300,7 +306,7 @@ fun ChatScreen(
                     val body = r.body
                     personaOptions = withContext(Dispatchers.Default) { Models.userPersonas(body) }
                 }
-                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
             }
             refreshPersona()
         }
@@ -488,13 +494,13 @@ fun ChatScreen(
     DisposableEffect(chat) { onDispose { chat.dispose() } }
     // 顶部状态栏只展示两项，取值只来自当前聊天的状态快照（不读旧 character_states / 消息状态兜底）。
     val stateItems = remember(liveState) { parseStateItems(liveState.orEmpty()) }
-    val currentStatusLine = "当前状态 · " + ChatStateDisplay.currentStatusText(stateItems)
-    val moodLine = "心情 · " + ChatStateDisplay.moodText(stateItems)
+    val currentStatusLine = "她现在的状态 · " + ChatStateDisplay.currentStatusText(stateItems, stateLoading)
+    val moodLine = "心情 · " + ChatStateDisplay.moodText(stateItems, stateLoading)
     val inputHint = when {
         stageEnded -> ChatWindowPolicy.STAGE_ENDED_HINT
         oldWindow -> ChatWindowPolicy.OLD_WINDOW_HINT
-        intimate -> if (adultTheaterActive) "写下你的动作或台词…" else "写下台词或旁白…"
-        mode == "story" -> "写下台词或旁白…"
+        intimate -> if (adultTheaterActive) "写一句台词或动作…" else "写对话或旁白…"
+        mode == "story" -> "写对话或旁白…"
         else -> "发消息…"
     }
     fun sendChatMessage(text: String) {
@@ -584,7 +590,7 @@ fun ChatScreen(
                     }
                     vm.show("已结束小剧场，回到普通聊天")
                 }
-                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
             }
         }
     }
@@ -688,7 +694,7 @@ fun ChatScreen(
                         contentPadding = if (normalBar) PaddingValues(0.dp) else PaddingValues(4.dp),
                         modifier = if (normalBar) Modifier.width(52.dp) else Modifier,
                     ) {
-                        Text(if (theaterSessionId != null) "结束小剧场" else "退出亲密", fontSize = 11.sp, color = Wx.Text)
+                        Text(if (theaterSessionId != null) "结束小剧场" else "离开小剧场", fontSize = 11.sp, color = Wx.Text)
                     }
                 }
             Box {
@@ -707,7 +713,7 @@ fun ChatScreen(
                             requestExitTheater()
                         } else if (!stageLoading) {
                             stageLoading = true
-                            vm.show("正在检查小剧场…")
+                            vm.show("正在查看小剧场…")
                             scope.launch {
                                 try {
                                     // 1) 有进行中的舞台就直接恢复
@@ -716,7 +722,7 @@ fun ChatScreen(
                                             val active = Models.theaterSessions(list.body).firstOrNull { it.status == "active" }
                                             if (active != null) { enterTheater(active.id); return@launch }
                                         }
-                                        is ApiResult.Failure -> { vm.show("${list.code}: ${list.message}"); return@launch }
+                                        is ApiResult.Failure -> { vm.show("${userErrorText(list.code, list.message)}"); return@launch }
                                     }
                                     // 2) 没有进行中的舞台：读取开场白库（即使 0 条也弹出选择器：可自己写或让 AI 现编）
                                     when (val r = vm.api.openings(cid)) {
@@ -724,7 +730,7 @@ fun ChatScreen(
                                             openingOptions = Models.openings(r.body)
                                             return@launch
                                         }
-                                        is ApiResult.Failure -> { vm.show("${r.code}: ${r.message}"); return@launch }
+                                        is ApiResult.Failure -> { vm.show("${userErrorText(r.code, r.message)}"); return@launch }
                                     }
                                 } finally {
                                     stageLoading = false
@@ -733,7 +739,7 @@ fun ChatScreen(
                         }
                     })
                     if (theaterSessionId != null) {
-                        DropdownMenuItem(text = { Text("导演备注") }, enabled = !readOnly, onClick = {
+                        DropdownMenuItem(text = { Text("本场提示") }, enabled = !readOnly, onClick = {
                             moreOpen = false; showDirectorNotes = true
                         })
                     }
@@ -743,7 +749,7 @@ fun ChatScreen(
                         })
                     }
                     if (theaterSessionId != null) {
-                        DropdownMenuItem(text = { Text("状态") }, onClick = {
+                        DropdownMenuItem(text = { Text("她的状态") }, onClick = {
                             moreOpen = false; nav.navigate(Routes.stateVars(cid))
                         })
                     }
@@ -821,7 +827,7 @@ fun ChatScreen(
             ) {
                 Text("继续小剧场", fontSize = 12.sp, color = Wx.GreenDark, fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f))
-                Text("有进行中的小剧场，点击恢复 ›", fontSize = 11.sp, color = Wx.Green)
+                Text("还有一场没结束的小剧场，点这里继续 ›", fontSize = 11.sp, color = Wx.Green)
             }
         }
         if (disconnected || error != null) {
@@ -830,10 +836,10 @@ fun ChatScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    error ?: "已断开（不自动重发）",
+                    error ?: "连接已断（不会自动重发）",
                     color = Wx.Danger, fontSize = 12.sp, modifier = Modifier.weight(1f),
                 )
-                if (disconnected) TextButton(onClick = { chat.reconnect() }) { Text("重连", color = Wx.Green) }
+                if (disconnected) TextButton(onClick = { chat.reconnect() }) { Text("重新连接", color = Wx.Green) }
                 TextButton(onClick = { chat.dismissError() }) { Text("关闭", color = Wx.Sub) }
             }
         }
@@ -881,30 +887,41 @@ fun ChatScreen(
                         animationSpec = tween(durationMillis = if (highlighted) 200 else 700),
                         label = "chatMessageHighlight",
                     )
-                    Box(
-                        Modifier.fillMaxWidth().background(highlightColor)
-                            .border(1.5.dp, highlightColor, RoundedCornerShape(8.dp)),
-                    ) {
-                        if (mode == "chat") {
-                            if (isMe) {
-                                ChatUserBubble(m.content, render) { menuFor = m }
-                            } else if (m.structured != null) {
-                                StructuredChatAssistant(m, charName, render, cid) { menuFor = m }
+                    // reverseLayout 下每个消息项内部仍是正常从上到下：分隔在消息上方，整项随消息 key 稳定移动。
+                    Column(Modifier.fillMaxWidth()) {
+                        messageTimeDividers[m.id]?.let { label -> ChatTimeDivider(label) }
+                        Box(
+                            Modifier.fillMaxWidth().background(highlightColor)
+                                .border(1.5.dp, highlightColor, RoundedCornerShape(8.dp)),
+                        ) {
+                            if (mode == "chat") {
+                                if (isMe) {
+                                    ChatUserBubble(m.content, render) { menuFor = m }
+                                } else if (m.structured != null) {
+                                    StructuredChatAssistant(m, charName, render, cid) { menuFor = m }
+                                } else {
+                                    LegacyAssistantRow(m, charName, render, cid) { menuFor = m }
+                                }
                             } else {
-                                LegacyAssistantRow(m, charName, render, cid) { menuFor = m }
+                                NarrativeMessageRow(
+                                    m, isMe, render, intimate && adultTheaterActive,
+                                    showHook = mode == "story" && !afterglow && hookMode != "off",
+                                ) { menuFor = m }
                             }
-                        } else {
-                            NarrativeMessageRow(
-                                m, isMe, render, intimate && adultTheaterActive,
-                                showHook = mode == "story" && !afterglow && hookMode != "off",
-                            ) { menuFor = m }
+                        }
+                        messageTimeLabels[m.id]?.let { label ->
+                            Text(
+                                label, fontSize = 10.sp, lineHeight = 13.sp, color = Wx.Sub,
+                                textAlign = if (isMe) TextAlign.End else TextAlign.Start,
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp),
+                            )
                         }
                     }
                 }
                 // 顶部卡片位于倒排列表末尾；从 index 大→小显示，因此这里按旧版自上而下的逆序书写。
                 if (showStageLoading) {
                     item(key = "hdr_stage_loading") {
-                        Text("正在生成开场白…", fontSize = 13.sp, color = Wx.Sub,
+                        Text("正在生成小剧场开场白…", fontSize = 13.sp, color = Wx.Sub,
                             modifier = Modifier.fillMaxWidth().padding(24.dp),
                             textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                     }
@@ -930,8 +947,8 @@ fun ChatScreen(
                     item(key = "hdr_afterglow_card") {
                         Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
                             .background(Color(0xFFFFEFE2), RoundedCornerShape(10.dp)).padding(10.dp)) {
-                            Text("余韵 · 还没切回聊天", fontSize = 12.sp, color = Color(0xFF9A5F48))
-                            Text("呼吸、沉默、触碰和事后对话都可以继续。", fontSize = 11.sp, color = Wx.Sub,
+                            Text("还没回到普通聊天", fontSize = 12.sp, color = Color(0xFF9A5F48))
+                            Text("可以继续聊刚才发生的事，或随时回到普通聊天。", fontSize = 11.sp, color = Wx.Sub,
                                 modifier = Modifier.padding(top = 2.dp))
                             TextButton(enabled = !readOnly, onClick = {
                                 if (theaterSessionId != null) requestExitTheater()
@@ -992,7 +1009,7 @@ fun ChatScreen(
                     if (theaterSessionId != null) {
                         Surface(shape = RoundedCornerShape(12.dp), color = if (optionsOn) Wx.GreenSoft else Wx.ChipBg,
                             modifier = Modifier.clickable { optionsOn = !optionsOn }) {
-                            Text("选项 · ${if (optionsOn) "开" else "关"}", fontSize = 11.sp, color = Wx.Text,
+                            Text("可选回复 · ${if (optionsOn) "开" else "关"}", fontSize = 11.sp, color = Wx.Text,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
                         }
                         Spacer(Modifier.width(6.dp))
@@ -1001,7 +1018,7 @@ fun ChatScreen(
                         modifier = Modifier.clickable {
                             hookMode = when (hookMode) { "off" -> "auto"; "auto" -> "every"; else -> "off" }
                         }) {
-                        Text("悬念 · ${when (hookMode) { "off" -> "关"; "every" -> "每轮"; else -> "自动" }}",
+                        Text("剧情悬念 · ${when (hookMode) { "off" -> "关"; "every" -> "每轮"; else -> "自动" }}",
                             fontSize = 11.sp, color = Wx.Text,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
                     }
@@ -1140,7 +1157,7 @@ fun ChatScreen(
             WxAlertDialog(
                 onDismissRequest = { confirmStop = false },
                 title = { Text("停止生成？") },
-                text = { Text("停止后这次回复不会完整保留，需要重新发送。") },
+                text = { Text("这次回复没写完，不会完整保存，需要重新发送。") },
                 confirmButton = {
                     TextButton(onClick = { confirmStop = false; chat.cancelStream() }) {
                         Text("停止", color = Wx.Danger)
@@ -1218,7 +1235,7 @@ fun ChatScreen(
         ModalBottomSheet(onDismissRequest = { personaPicker = false }, containerColor = Color(0xFFF7F7F7)) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text("切换用户身份", fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                    Text("切换我的身份", fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
                         color = Wx.Text, modifier = Modifier.weight(1f))
                     TextButton(onClick = {
                         personaPicker = false
@@ -1231,16 +1248,16 @@ fun ChatScreen(
                         scope.launch {
                             when (val r = vm.api.setCharacterPersona(cid, null)) {
                                 is ApiResult.Success -> { userPersona = null; personaPicker = false }
-                                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                             }
                         }
                     },
                 ) {
-                    Text("不使用身份", fontSize = 13.sp, color = Wx.Sub,
+                    Text("不指定身份", fontSize = 13.sp, color = Wx.Sub,
                         modifier = Modifier.padding(12.dp))
                 }
                 if (personaOptions.isEmpty()) {
-                    Text("还没有用户身份，点右上角「管理」新建", fontSize = 12.sp, color = Wx.Sub,
+                    Text("还没有我的身份，点右上角「管理」新建", fontSize = 12.sp, color = Wx.Sub,
                         modifier = Modifier.padding(top = 12.dp))
                 } else {
                     LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
@@ -1255,7 +1272,7 @@ fun ChatScreen(
                                             is ApiResult.Success -> {
                                                 userPersona = p; personaPicker = false
                                             }
-                                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                                         }
                                     }
                                 },
@@ -1284,7 +1301,7 @@ fun ChatScreen(
                 openingOptions = null
                 if (!stageLoading) {
                     stageLoading = true
-                    vm.show(if (picked == null) "正在生成开场白…" else "正在进入小剧场…")
+                    vm.show(if (picked == null) "正在生成小剧场开场白…" else "正在进入小剧场…")
                     scope.launch {
                         try { createTheaterNow(picked?.id) } finally { stageLoading = false }
                     }
@@ -1310,7 +1327,7 @@ fun ChatScreen(
             title = { Text("清空聊天记录") },
             text = {
                 Column {
-                    Text("将删除这个角色的全部聊天消息与旧版本、轮次记录和未完成的抽取任务。角色、人格、世界书、成长数据保留；清空后不可恢复。",
+                    Text("会删除和这个角色的全部聊天、回复修改记录、对话回合，以及还没做完的后台整理；角色、性格、背景设定和成长记录会保留。清空后不能恢复。",
                         fontSize = 12.sp, color = Wx.Sub, lineHeight = 18.sp)
                     Spacer(Modifier.height(8.dp))
                     Row(
@@ -1318,7 +1335,7 @@ fun ChatScreen(
                         modifier = Modifier.fillMaxWidth().clickable { clearMemories = !clearMemories },
                     ) {
                         Checkbox(checked = clearMemories, onCheckedChange = { clearMemories = it })
-                        Text("同时清空聊天产生的记忆（默认不勾；人格/世界书/成长仍保留）",
+                        Text("同时删掉聊天中整理出的记忆（默认不勾；性格、背景设定和成长记录仍保留）",
                             fontSize = 12.sp, color = Wx.Text)
                     }
                 }
@@ -1347,13 +1364,13 @@ fun ChatScreen(
         ModalBottomSheet(onDismissRequest = { menuFor = null }, containerColor = Color(0xFFF7F7F7)) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
                 Text("“${m.content.take(40)}”", color = Wx.Sub, fontSize = 12.sp)
-                Text("${m.role} · 版本 ${m.versionNo}", color = Wx.Sub, fontSize = 10.sp,
+                Text(if (m.role == "user") "我 · 第 ${m.versionNo} 版" else "她 · 第 ${m.versionNo} 版", color = Wx.Sub, fontSize = 10.sp,
                     modifier = Modifier.padding(bottom = 8.dp))
                 MenuRow("复制") {
                     clipboard.setText(AnnotatedString(m.content)); menuFor = null
                 }
                 if (ChatWindowPolicy.showWriteMenu(readOnly)) {
-                    MenuRow("编辑并另存为新版本", enabled = !busy && !regenerating) { menuFor = null; editFor = m }
+                    MenuRow("修改并另存为第 ${m.versionNo + 1} 版", enabled = !busy && !regenerating) { menuFor = null; editFor = m }
                     if (m.role == "assistant") {
                         MenuRow(
                             text = if (regenerating) "重新生成中…" else "重新生成回复",
@@ -1369,24 +1386,24 @@ fun ChatScreen(
                                 versionItems = Models.messages(r.body)
                                 versionTarget = m
                             }
-                            is ApiResult.Failure -> Toast.makeText(ctx, "${r.code}: ${r.message}", Toast.LENGTH_SHORT).show()
+                            is ApiResult.Failure -> Toast.makeText(ctx, "${userErrorText(r.code, r.message)}", Toast.LENGTH_SHORT).show()
                         }
                     }
                 }
                 if (ChatWindowPolicy.showWriteMenu(readOnly)) {
                     MenuRow("引用") { menuFor = null; input = "「${m.content.take(40)}」" }
                 }
-                MenuRow("收藏为名场面") {
+                MenuRow("收藏到回忆册") {
                     menuFor = null
                     scope.launch {
-                        val title = m.content.trim().take(16).ifBlank { "名场面" }
+                        val title = m.content.trim().take(16).ifBlank { "回忆" }
                         when (val r = vm.api.createAlbum(cid, title, m.content, m.id)) {
-                            is ApiResult.Success -> Toast.makeText(ctx, "已收藏到名场面回忆册", Toast.LENGTH_SHORT).show()
-                            is ApiResult.Failure -> Toast.makeText(ctx, "${r.code}: ${r.message}", Toast.LENGTH_SHORT).show()
+                            is ApiResult.Success -> Toast.makeText(ctx, "已收藏到回忆册", Toast.LENGTH_SHORT).show()
+                            is ApiResult.Failure -> Toast.makeText(ctx, "${userErrorText(r.code, r.message)}", Toast.LENGTH_SHORT).show()
                         }
                     }
                 }
-                Text("旧版本不会被删除；气泡默认显示最新版本，角标显示 vN。",
+                Text("旧版回复不会被删除；默认显示最新版，气泡角上的 v3 表示第 3 版。",
                     color = Wx.Sub, fontSize = 10.sp, modifier = Modifier.padding(top = 6.dp))
             }
         }
@@ -1394,7 +1411,7 @@ fun ChatScreen(
 
     if (searchOpen) {
         WxAlertDialog(onDismissRequest = { searchOpen = false }, containerColor = Color.White,
-            title = { Text("搜索聊天记录") },
+            title = { Text("在聊天记录里搜索") },
             text = {
                 Column {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
@@ -1407,7 +1424,7 @@ fun ChatScreen(
                                 scope.launch {
                                     when (val r = vm.api.searchMessages(cid, searchQuery.trim())) {
                                         is ApiResult.Success -> searchResults = Models.messages(r.body)
-                                        is ApiResult.Failure -> Toast.makeText(ctx, "${r.code}: ${r.message}", Toast.LENGTH_SHORT).show()
+                                        is ApiResult.Failure -> Toast.makeText(ctx, "${userErrorText(r.code, r.message)}", Toast.LENGTH_SHORT).show()
                                     }
                                 }
                             }) { Text("搜索", color = Wx.Green) }
@@ -1434,13 +1451,13 @@ fun ChatScreen(
                                                 searchOpen = false
                                                 nav.navigate(target.route)
                                             }
-                                            null -> Toast.makeText(ctx, "这条搜索结果缺少消息或角色信息", Toast.LENGTH_SHORT).show()
+                                            null -> Toast.makeText(ctx, "这条搜索结果不完整，可能已被删除", Toast.LENGTH_SHORT).show()
                                         }
                                     }.padding(vertical = 4.dp))
                             }
                         }
                     } else if (searchQuery.isNotBlank()) {
-                        Text("没有匹配的消息或还没搜索。", fontSize = 11.sp, color = Wx.Sub,
+                        Text("没有找到相关消息，或你还没有输入关键词。", fontSize = 11.sp, color = Wx.Sub,
                             modifier = Modifier.padding(top = 6.dp))
                     }
                 }
@@ -1453,14 +1470,14 @@ fun ChatScreen(
         WxAlertDialog(
             onDismissRequest = { showDirectorNotes = false },
             containerColor = Color.White,
-            title = { Text("导演备注") },
+            title = { Text("本场提示") },
             text = {
                 Column {
-                    Text("只在当前小剧场生效，作为幕后指令带给 AI，不显示为聊天消息、不进聊天记录；每条最多 1000 字，每轮合计最多带 3 条。",
+                    Text("只在这一次小剧场里有效，会悄悄告诉 AI，不显示为聊天消息，也不进聊天记录；每条最多 1000 字，每轮最多带 3 条。",
                         fontSize = 11.sp, color = Wx.Sub, lineHeight = 16.sp)
                     Spacer(Modifier.height(6.dp))
                     if (directorNotes.isEmpty()) {
-                        Text("当前没有生效的备注。", fontSize = 12.sp, color = Wx.Sub,
+                        Text("现在还没有本场提示。", fontSize = 12.sp, color = Wx.Sub,
                             modifier = Modifier.padding(vertical = 6.dp))
                     } else {
                         directorNotes.toList().forEachIndexed { index, n ->
@@ -1471,7 +1488,7 @@ fun ChatScreen(
                                 Column(Modifier.weight(1f)) {
                                     Text(n.content, fontSize = 12.5.sp, color = Wx.Text, lineHeight = 18.sp,
                                         maxLines = 4, overflow = TextOverflow.Ellipsis)
-                                    Text(if (n.persistent) "持续到结束" else "剩余 ${n.remaining} 轮",
+                                    Text(if (n.persistent) "一直用到结束" else "还有 ${n.remaining} 轮",
                                         fontSize = 10.5.sp, color = Wx.Green, modifier = Modifier.padding(top = 2.dp))
                                 }
                                 TextButton(onClick = {
@@ -1494,12 +1511,12 @@ fun ChatScreen(
                     Spacer(Modifier.height(6.dp))
                     WxTextField(
                         value = noteContent, onValueChange = { noteContent = it.take(1000) },
-                        label = { Text("备注正文", fontSize = 12.sp) },
+                        label = { Text("提示内容", fontSize = 12.sp) },
                         minLines = 2, maxLines = 4, modifier = Modifier.fillMaxWidth(),
                     )
                     Spacer(Modifier.height(4.dp))
-                    Text("生效方式", fontSize = 11.sp, color = Wx.Sub)
-                    listOf("once" to "仅本轮", "rounds" to "接下来 N 轮", "persist" to "持续到结束").forEach { (value, label) ->
+                    Text("什么时候有效", fontSize = 11.sp, color = Wx.Sub)
+                    listOf("once" to "只这一轮", "rounds" to "接下来 N 轮", "persist" to "一直用到结束").forEach { (value, label) ->
                         Row(
                             Modifier.fillMaxWidth().clickable { noteMode = value }.padding(vertical = 1.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1540,7 +1557,7 @@ fun ChatScreen(
                             noteRounds = "3"
                         }
                     },
-                ) { Text("添加备注", color = Wx.Green) }
+                ) { Text("添加提示", color = Wx.Green) }
             },
             dismissButton = { TextButton(onClick = { showDirectorNotes = false }) { Text("关闭", color = Wx.Sub) } },
         )
@@ -1552,10 +1569,10 @@ fun ChatScreen(
         var editText by remember(editing.id) { mutableStateOf(editing.content) }
         WxAlertDialog(
             onDismissRequest = { editFor = null },
-            title = { Text("编辑为新版本") },
+            title = { Text("修改并另存为第 ${editing.versionNo + 1} 版") },
             text = {
                 Column {
-                    Text("原消息保留，新内容会追加为 v${editing.versionNo + 1}", fontSize = 11.sp, color = Wx.Sub)
+                    Text("原来的回复会保留，新内容会存成第 ${editing.versionNo + 1} 版", fontSize = 11.sp, color = Wx.Sub)
                     Spacer(Modifier.height(6.dp))
                     WxTextField(value = editText, onValueChange = { editText = it }, minLines = 3)
                 }
@@ -1573,7 +1590,7 @@ fun ChatScreen(
                         val target = editing; editFor = null
                         chat.addVersion(target, editText)
                     }
-                }) { Text("保存为新版本", color = Wx.Green) }
+                }) { Text("保存为新一版", color = Wx.Green) }
             },
             dismissButton = { TextButton(onClick = { editFor = null }) { Text("取消", color = Wx.Sub) } },
         )
@@ -1584,9 +1601,9 @@ fun ChatScreen(
     if (vt != null) {
         ModalBottomSheet(onDismissRequest = { versionTarget = null }, containerColor = Color(0xFFF7F7F7)) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
-                Text("消息版本", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = Wx.Text,
+                Text("回复的修改记录", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = Wx.Text,
                     modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
-                Text("同一条回复的多个版本；都在同一条时间线上", fontSize = 11.sp, color = Wx.Sub,
+                Text("同一条回复改过几次，都按先后保留", fontSize = 11.sp, color = Wx.Sub,
                     modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
                 Spacer(Modifier.height(8.dp))
                 val latest = versionItems.maxOfOrNull { it.versionNo } ?: 0
@@ -1614,7 +1631,7 @@ fun ChatScreen(
         AlertDialog(
             onDismissRequest = { showExitTheaterDialog = false },
             title = { Text("离开小剧场？") },
-            text = { Text("暂时离开会保留当前小剧场进度、消息和导演备注，可从普通聊天页的“继续小剧场”回来；结束小剧场会生成结束回顾并结束本次小剧场。") },
+            text = { Text("暂时离开会保留这次小剧场的进度、消息和本场提示，可以从普通聊天页的“继续小剧场”回来；结束小剧场会保存一条简短回顾，然后结束这次小剧场。") },
             confirmButton = {
                 Row(horizontalArrangement = Arrangement.End) {
                     TextButton(onClick = { showExitTheaterDialog = false }) { Text("取消", color = Wx.Sub) }
@@ -1810,6 +1827,17 @@ private fun LegacyAssistantRow(m: Message, charName: String, render: (String) ->
     }
 }
 
+@Composable
+private fun ChatTimeDivider(label: String) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, fontSize = 11.sp, lineHeight = 14.sp, color = Wx.Sub)
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun NarrativeMessageRow(m: Message, isMe: Boolean, render: (String) -> String,
@@ -1859,7 +1887,7 @@ private fun ThoughtCard(text: String, defaultOpen: Boolean, warm: Boolean) {
         modifier = Modifier.fillMaxWidth().padding(top = 5.dp).clickable { open = !open },
     ) {
         Column(Modifier.padding(horizontal = 10.dp, vertical = 7.dp)) {
-            Text(if (open) "她的心里话 ⌃" else "她的心里话 ⌄", fontSize = 11.sp, color = Wx.Sub)
+            Text(if (open) "她没说出口的话 ⌃" else "她没说出口的话 ⌄", fontSize = 11.sp, color = Wx.Sub)
             if (open) Text(text, fontSize = 12.5.sp, lineHeight = 19.sp,
                 color = if (warm) Color(0xFF8F5A48) else Wx.Text, modifier = Modifier.padding(top = 3.dp))
         }

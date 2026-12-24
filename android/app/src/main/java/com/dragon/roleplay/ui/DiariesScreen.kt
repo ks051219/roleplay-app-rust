@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -38,7 +40,7 @@ fun DiariesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     suspend fun reload() {
         when (val r = vm.api.diaries(cid)) {
             is ApiResult.Success -> { items.clear(); items.addAll(Models.diaries(r.body)); loaded = true }
-            is ApiResult.Failure -> { loaded = true; vm.show("${r.code}: ${r.message}") }
+            is ApiResult.Failure -> { loaded = true; vm.show("${userErrorText(r.code, r.message)}") }
         }
     }
     LaunchedEffect(cid) {
@@ -69,7 +71,7 @@ fun DiariesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     scope.launch {
                         when (val r = vm.api.setDiarySettings(cid, on, readback)) {
                             is ApiResult.Success -> autoDiary = on
-                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                         }
                         autoBusy = false
                     }
@@ -77,7 +79,7 @@ fun DiariesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
             }
             Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("让日记影响后续聊天", fontSize = 13.5.sp, color = Wx.Text)
+                    Text("让日记参与后续聊天", fontSize = 13.5.sp, color = Wx.Text)
                     Text("关闭后，日记仍可查看和手动写，但不再进入聊天与主动消息的背景", fontSize = 10.5.sp, color = Wx.Sub)
                 }
                 Switch(checked = readback, enabled = !readbackBusy, onCheckedChange = { on ->
@@ -85,7 +87,7 @@ fun DiariesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     scope.launch {
                         when (val r = vm.api.setDiarySettings(cid, autoDiary, on)) {
                             is ApiResult.Success -> readback = on
-                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                         }
                         readbackBusy = false
                     }
@@ -97,7 +99,7 @@ fun DiariesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     scope.launch {
                         when (val r = vm.api.generateDiary(cid)) {
                             is ApiResult.Success -> { vm.show("日记已生成"); reload() }
-                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                         }
                         generating = false
                     }
@@ -105,7 +107,7 @@ fun DiariesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                 shape = RoundedCornerShape(8.dp),
             ) { Text(if (generating) "正在写日记…" else "根据最近聊天写一篇日记", fontSize = 13.sp) }
-            Text("开启回灌时，最近日记会作为角色自己的主观手账进入后续聊天与主动消息；不覆盖世界书和事实记忆，修改或删除后下一次立即生效。",
+            Text("打开后，最近日记会作为她自己的日记内容，出现在后续聊天和主动消息里；不会改掉背景设定和已确认的记忆；修改或删除后，下一次就会生效。",
                 fontSize = 10.5.sp, color = Wx.Sub, modifier = Modifier.padding(horizontal = 14.dp))
             LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -174,7 +176,7 @@ fun DiariesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                         else vm.api.updateDiary(cid, editing!!.id, t, content.trim(), mood.trim())
                         when (r) {
                             is ApiResult.Success -> { showEditor = false; vm.show("已保存"); reload() }
-                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                         }
                     }
                 }) { Text("保存", color = Wx.Green) }
@@ -192,7 +194,7 @@ fun DiariesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 scope.launch {
                     when (val r = vm.api.deleteDiary(cid, del.id)) {
                         is ApiResult.Success -> { vm.show("已删除"); reload() }
-                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                        is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                     }
                 }
             }) { Text("删除", color = Wx.Danger) } },

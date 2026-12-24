@@ -7,12 +7,27 @@ package com.dragon.roleplay.ui
  */
 internal object StateRefreshPolicy {
 
-    /** 每个回复完成后，距离「完成」的延迟（毫秒）。 */
-    val refreshDelaysMs: List<Long> = listOf(3_000L, 10_000L)
+    /** 每个回复完成后，距离「完成」的刷新时间点（毫秒）；首个 1.5 秒让后台抽取尽早跟上。 */
+    val refreshDelaysMs: List<Long> = listOf(1_500L, 3_000L, 10_000L)
 
     /** 最长等待上限：超过它还没更新就不再重试，避免长时间挂着无意义的请求。 */
     const val MAX_DELAY_MS: Long = 12_000L
 
     fun isValid(delays: List<Long>): Boolean =
-        delays.isNotEmpty() && delays.zipWithNext().all { (a, b) -> a < b } && delays.last() <= MAX_DELAY_MS
+        delays.isNotEmpty() && delays.all { it > 0 } &&
+            delays.zipWithNext().all { (a, b) -> a < b } && delays.last() <= MAX_DELAY_MS
+
+    /** 回复后状态延迟刷新是否仍属于当前流/窗口/聊天；已结束舞台与只读旧窗口一律不刷新。 */
+    fun canRefresh(
+        disposed: Boolean,
+        streamMatches: Boolean,
+        windowMatches: Boolean,
+        reconnectMatches: Boolean,
+        oldWindow: Boolean,
+        stageEnded: Boolean,
+        chatMatches: Boolean,
+        cacheMatches: Boolean,
+    ): Boolean =
+        !disposed && streamMatches && windowMatches && reconnectMatches &&
+            ChatWindowPolicy.canWrite(oldWindow, stageEnded) && chatMatches && cacheMatches
 }

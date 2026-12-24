@@ -11,19 +11,19 @@ class ExtractAlertPolicyTest {
     @Test
     fun releasedTurns_areReportedWithAutoRetryHint() {
         val msg = ExtractAlertPolicy.message(MemoryExtractAlert(failCount = 3, releasedTurns = 6, lastError = "upstream_error"))
-        assertEquals("记忆整理连续失败 3 次，6 轮对话还没整理成记忆，下次对话结束会自动重试。（upstream_error）", msg)
+        assertEquals("记忆已经连续 3 次没整理成功；还有 6 轮聊天没整理成记忆，下次聊完会自动再试。", msg)
     }
 
     @Test
     fun noReleasedTurns_doesNotPromiseAutoRetry() {
         val msg = ExtractAlertPolicy.message(MemoryExtractAlert(failCount = 2, releasedTurns = 0, lastError = ""))
-        assertEquals("记忆整理连续失败 2 次，这部分对话不会自动重试。", msg)
+        assertEquals("记忆已经连续 2 次没整理成功；有一部分聊天之后不会再自动整理。", msg)
     }
 
     @Test
     fun blankErrorCodeIsOmitted() {
         val msg = ExtractAlertPolicy.message(MemoryExtractAlert(failCount = 1, releasedTurns = 2, lastError = "  "))
-        assertEquals("记忆整理连续失败 1 次，2 轮对话还没整理成记忆，下次对话结束会自动重试。", msg)
+        assertEquals("记忆已经连续 1 次没整理成功；还有 2 轮聊天没整理成记忆，下次聊完会自动再试。", msg)
     }
 
     @Test

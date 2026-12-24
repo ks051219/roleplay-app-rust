@@ -9,11 +9,11 @@ use std::collections::HashMap;
 use std::env;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
@@ -29,7 +29,7 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use crate::{character_api, chat, compat, data_api, extras, group_api, growth_api, jobs_api, life_api, messages_api, proactive, providers, relations_api, state_api, story_api, theater_api, tools_api, workers};
+use crate::{character_api, chat, compat, data_api, extras, group_api, growth_api, growth_checkup, jobs_api, life_api, messages_api, proactive, providers, relations_api, state_api, story_api, theater_api, tools_api, workers};
 
 
 pub(crate) type HmacSha256 = Hmac<Sha256>;
@@ -294,6 +294,11 @@ pub(crate) fn init_db(path: &Path) -> Result<(), String> {
     let _ = conn.execute("ALTER TABLE characters ADD COLUMN heart_defense_stage TEXT NOT NULL DEFAULT '戒备'", []);
     // 角色卡后置指令独立字段（旧库平滑补列）；旧版导入拆分的「角色卡设定 · 历史后置指令」绿灯条目由下方幂等迁移收拢。
     let _ = conn.execute("ALTER TABLE characters ADD COLUMN post_history_instructions TEXT NOT NULL DEFAULT ''", []);
+    // 角色卡导入资料：作者、版本、全部标签、作者备注；旧库平滑补列，旧角色取默认空值。
+    let _ = conn.execute("ALTER TABLE characters ADD COLUMN creator TEXT NOT NULL DEFAULT ''", []);
+    let _ = conn.execute("ALTER TABLE characters ADD COLUMN character_version TEXT NOT NULL DEFAULT ''", []);
+    let _ = conn.execute("ALTER TABLE characters ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'", []);
+    let _ = conn.execute("ALTER TABLE characters ADD COLUMN creator_notes TEXT NOT NULL DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE character_diaries ADD COLUMN auto_generated INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE character_diaries ADD COLUMN diary_day TEXT NOT NULL DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE character_states ADD COLUMN emotion TEXT NOT NULL DEFAULT ''", []);
@@ -304,6 +309,7 @@ pub(crate) fn init_db(path: &Path) -> Result<(), String> {
     let _ = conn.execute("ALTER TABLE character_states ADD COLUMN energy INTEGER NOT NULL DEFAULT 60", []);
     let _ = conn.execute("ALTER TABLE character_states ADD COLUMN availability TEXT NOT NULL DEFAULT 'free'", []);
     let _ = conn.execute("ALTER TABLE character_states ADD COLUMN activity_updated_at TEXT", []);
+    let _ = conn.execute("ALTER TABLE character_states ADD COLUMN status_updated_at TEXT", []);
     let _ = conn.execute("ALTER TABLE character_diary_settings ADD COLUMN readback_enabled INTEGER NOT NULL DEFAULT 1", []);
     let _ = conn.execute("ALTER TABLE characters ADD COLUMN active_chat_id TEXT NOT NULL DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE training_events ADD COLUMN target_item_id TEXT", []);
@@ -313,6 +319,8 @@ pub(crate) fn init_db(path: &Path) -> Result<(), String> {
     let _ = conn.execute("ALTER TABLE chats ADD COLUMN theater_stage TEXT NOT NULL DEFAULT '试探'", []);
     let _ = conn.execute("ALTER TABLE chats ADD COLUMN theater_status TEXT NOT NULL DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE chats ADD COLUMN ended_at TEXT", []);
+    // 状态初始化标记：每个 chat 首次迁移/读取后 state_values 即成为权威，旧 character_states 只作初始化来源。
+    let _ = conn.execute("ALTER TABLE chats ADD COLUMN state_initialized INTEGER NOT NULL DEFAULT 0", []);
     // 小剧场回顾类型：新记录写 short（简短事件标签），旧长原文摘要保持 '' 视为 legacy。
     let _ = conn.execute("ALTER TABLE theater_recaps ADD COLUMN recap_kind TEXT NOT NULL DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE world_entries ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0 CHECK (disabled IN (0, 1))", []);
@@ -322,6 +330,8 @@ pub(crate) fn init_db(path: &Path) -> Result<(), String> {
     let _ = conn.execute("ALTER TABLE world_entries ADD COLUMN probability INTEGER NOT NULL DEFAULT 100 CHECK (probability BETWEEN 0 AND 100)", []);
     let _ = conn.execute("ALTER TABLE world_entries ADD COLUMN insert_depth INTEGER NOT NULL DEFAULT 4 CHECK (insert_depth BETWEEN 0 AND 100)", []);
     let _ = conn.execute("ALTER TABLE world_entries ADD COLUMN insert_position INTEGER NOT NULL DEFAULT 0 CHECK (insert_position BETWEEN 0 AND 7)", []);
+    // 世界书深度插入角色（system/user/assistant）：卡面 extensions.depth_prompt.role 映射保存。
+    let _ = conn.execute("ALTER TABLE world_entries ADD COLUMN insert_role TEXT NOT NULL DEFAULT 'system'", []);
     let _ = conn.execute("ALTER TABLE world_entries ADD COLUMN group_name TEXT NOT NULL DEFAULT ''", []);
     let _ = conn.execute("ALTER TABLE world_entries ADD COLUMN group_weight INTEGER NOT NULL DEFAULT 100 CHECK (group_weight BETWEEN 1 AND 10000)", []);
     // 极旧库可能缺 comment 列：兼容补列，避免迁移与提示词世界书查询因缺列失效。
@@ -342,6 +352,9 @@ pub(crate) fn init_db(path: &Path) -> Result<(), String> {
         CREATE TABLE IF NOT EXISTS state_changes (id TEXT PRIMARY KEY, character_id TEXT NOT NULL, chat_id TEXT NOT NULL, turn_id TEXT, assistant_message_id TEXT, version_group TEXT, version_no INTEGER NOT NULL DEFAULT 1, op TEXT NOT NULL CHECK (op IN ('set','add','remove')), name TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_state_changes_chat ON state_changes(chat_id, created_at, id);
         CREATE TABLE IF NOT EXISTS state_values (chat_id TEXT NOT NULL, name TEXT NOT NULL, value_json TEXT NOT NULL, updated_turn_id TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (chat_id, name));
+        CREATE TABLE IF NOT EXISTS state_extract_attempts (id TEXT PRIMARY KEY, character_id TEXT NOT NULL, chat_id TEXT NOT NULL, turn_id TEXT NOT NULL, assistant_message_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL CHECK (status IN ('updated','no_change','skipped_no_defs','failed_extractor','failed_parse','failed_rejected','error')), ops_count INTEGER NOT NULL DEFAULT 0, error_message TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, finished_at TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS idx_state_extract_attempts_char_finished ON state_extract_attempts(character_id, finished_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_state_extract_attempts_turn ON state_extract_attempts(turn_id, finished_at DESC, id DESC);
         CREATE TABLE IF NOT EXISTS character_life_schedule(id TEXT PRIMARY KEY, character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE, weekday INTEGER NOT NULL, start_time TEXT NOT NULL, end_time TEXT NOT NULL, activity TEXT NOT NULL, availability TEXT NOT NULL DEFAULT 'free', allow_proactive INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_life_schedule_char ON character_life_schedule(character_id, weekday, start_time);
         CREATE TABLE IF NOT EXISTS character_life_overrides(character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE, date TEXT NOT NULL, activity TEXT NOT NULL DEFAULT '', availability TEXT NOT NULL DEFAULT 'free', allow_proactive INTEGER NOT NULL DEFAULT 1, note TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL, PRIMARY KEY(character_id,date));
@@ -582,9 +595,63 @@ pub(crate) struct LoginRequest {
     pub(crate) password: String,
 }
 
+const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+const LOGIN_FAILURE_LIMIT: usize = 5;
+const LOGIN_FAILURE_MAX_ENTRIES: usize = 1024;
+const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Default)]
+struct LoginFailureStore {
+    entries: HashMap<String, Vec<Instant>>,
+}
+
+static LOGIN_FAILURES: OnceLock<Mutex<LoginFailureStore>> = OnceLock::new();
+
+fn login_failure_store() -> &'static Mutex<LoginFailureStore> {
+    LOGIN_FAILURES.get_or_init(|| Mutex::new(LoginFailureStore::default()))
+}
+
+fn login_failure_key(username: &str) -> String {
+    username.trim().to_ascii_lowercase()
+}
+
+fn prune_login_failures(store: &mut LoginFailureStore, now: Instant) {
+    store.entries.retain(|_, attempts| {
+        attempts.retain(|at| now.saturating_duration_since(*at) < LOGIN_FAILURE_WINDOW);
+        !attempts.is_empty()
+    });
+}
+
+fn login_is_limited(store: &mut LoginFailureStore, key: &str, now: Instant) -> bool {
+    prune_login_failures(store, now);
+    store.entries.get(key).map(|attempts| attempts.len() >= LOGIN_FAILURE_LIMIT).unwrap_or(false)
+}
+
+fn record_login_failure(store: &mut LoginFailureStore, key: &str, now: Instant) {
+    prune_login_failures(store, now);
+    if !store.entries.contains_key(key) && store.entries.len() >= LOGIN_FAILURE_MAX_ENTRIES {
+        let oldest = store.entries.iter()
+            .min_by_key(|(_, attempts)| attempts.first().copied())
+            .map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest { store.entries.remove(&oldest); }
+    }
+    store.entries.entry(key.to_string()).or_default().push(now);
+}
+
+fn clear_login_failures(store: &mut LoginFailureStore, key: &str) {
+    store.entries.remove(key);
+}
+
 pub(crate) async fn login(State(state): State<AppState>, Json(body): Json<LoginRequest>) -> Result<Json<Value>, ApiError> {
     if body.username.is_empty() || body.username.len() > 128 || body.password.is_empty() || body.password.len() > 512 {
         return Err(ApiError::validation("Request validation failed"));
+    }
+    let failure_key = login_failure_key(&body.username);
+    {
+        let mut store = login_failure_store().lock().unwrap_or_else(|e| e.into_inner());
+        if login_is_limited(&mut store, &failure_key, Instant::now()) {
+            return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts", "登录尝试过于频繁，请稍后再试。"));
+        }
     }
     let username = body.username;
     let password = body.password;
@@ -597,7 +664,13 @@ pub(crate) async fn login(State(state): State<AppState>, Json(body): Json<LoginR
     .await
     .map_err(|_| ApiError::internal())??;
     if !ok {
+        let mut store = login_failure_store().lock().unwrap_or_else(|e| e.into_inner());
+        record_login_failure(&mut store, &failure_key, Instant::now());
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "invalid_credentials", "Invalid username or password"));
+    }
+    {
+        let mut store = login_failure_store().lock().unwrap_or_else(|e| e.into_inner());
+        clear_login_failures(&mut store, &failure_key);
     }
     let (token, claims) = sign_token(&state.cfg, &password_fingerprint(
         &get_stored_hash(&open_conn(&state.db_path)?).unwrap_or_else(|| state.cfg.auth_password.clone()),
@@ -662,6 +735,16 @@ pub(crate) fn character_json(conn: &Connection, id: String, name: String, create
     let (age, nsfw_enabled): (Option<i64>, i64) = conn
         .query_row("SELECT age, COALESCE(nsfw_enabled,0) FROM characters WHERE id = ?", params![id], |row| Ok((row.get(0)?, row.get(1)?)))
         .unwrap_or((None, 0));
+    // 角色卡导入资料（旧库/旧角色缺列或空值时保持空默认，兼容旧数据）。
+    let (creator, character_version, tags_json, creator_notes): (String, String, String, String) = conn
+        .query_row(
+            "SELECT COALESCE(creator,''), COALESCE(character_version,''), COALESCE(tags_json,'[]'), COALESCE(creator_notes,'') FROM characters WHERE id = ?",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap_or_else(|_| (String::new(), String::new(), "[]".to_string(), String::new()));
+    let tags: Value = serde_json::from_str::<Value>(&tags_json).ok()
+        .filter(|v| v.is_array()).unwrap_or_else(|| json!([]));
     json!({
         "id": id,
         "name": name,
@@ -671,6 +754,10 @@ pub(crate) fn character_json(conn: &Connection, id: String, name: String, create
         "age": age,
         "nsfw_enabled": nsfw_enabled != 0,
         "nsfw_locked": crate::prompt::nsfw_age_locked(age),
+        "creator": creator,
+        "character_version": character_version,
+        "tags": tags,
+        "creator_notes": creator_notes,
         "unread": unread,
         "last_proactive_id": last_id,
         "has_chat": has_chat,
@@ -1150,6 +1237,9 @@ pub(crate) fn app(state: AppState) -> Router {
         .route("/api/characters", get(list_characters).post(character_api::create_character))
         .route("/api/characters/:character_id", get(get_character).patch(character_api::patch_character).delete(character_api::delete_character))
         .route("/api/characters/seed-draft", post(character_api::seed_draft))
+        .route("/api/characters/seed-name", post(character_api::seed_name))
+        .route("/api/characters/seed-inspirations", post(character_api::seed_inspirations))
+        .route("/api/characters/seed-regenerate", post(character_api::seed_regenerate))
         .route("/api/characters/import", post(character_api::import_tavern_card))
         .route("/api/characters/:character_id/chat", delete(character_api::clear_chat))
         .route("/api/characters/:character_id/post-history", get(character_api::get_post_history).patch(character_api::patch_post_history))
@@ -1214,6 +1304,7 @@ pub(crate) fn app(state: AppState) -> Router {
         .route("/api/characters/:character_id/growth/training-events", get(growth_api::list_training_events).post(growth_api::create_training_event))
         .route("/api/characters/:character_id/growth/unlocks", get(growth_api::get_unlocks))
         .route("/api/characters/:character_id/growth/weekly-report", get(growth_api::weekly_report))
+        .route("/api/characters/:character_id/growth/checkup", get(growth_checkup::growth_checkup))
 
         .route("/api/characters/:character_id/growth", get(compat::get_growth))
         .route("/api/characters/:character_id/state", get(compat::get_character_state).put(compat::set_character_state))
@@ -1243,6 +1334,7 @@ pub(crate) fn app(state: AppState) -> Router {
         .route("/api/characters/:character_id/theater/sessions", get(theater_api::list_sessions).post(theater_api::create_session))
         .route("/api/theater/sessions/:session_id/end", post(theater_api::end_session))
         .route("/api/characters/:character_id/openings", get(theater_api::list_openings).post(theater_api::create_opening))
+        .route("/api/characters/:character_id/openings/generate", post(theater_api::generate_opening))
         .route("/api/characters/:character_id/openings/:opening_id", patch(theater_api::update_opening).delete(theater_api::delete_opening))
         .route("/api/characters/:character_id/examples", get(theater_api::list_examples).post(theater_api::create_example))
         .route("/api/characters/:character_id/examples/:example_id", patch(theater_api::update_example).delete(theater_api::delete_example))
@@ -1269,7 +1361,7 @@ pub(crate) fn app(state: AppState) -> Router {
         .route("/api/characters/:character_id/story-saves/:save_id", delete(tools_api::delete_story_save))
         .route("/api/characters/:character_id/story-saves/:save_id/restore", post(tools_api::restore_story_save))
         .route("/api/characters/:character_id/proactive/trigger", post(workers::trigger_now))
-
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
 }
 
@@ -1309,6 +1401,18 @@ mod tests {
     }
     impl Drop for TempDb {
         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); }
+    }
+
+    fn state_with_auth(db: &TempDb, username: &str, password: &str) -> AppState {
+        AppState {
+            db_path: db.path.clone(),
+            cfg: Arc::new(Config {
+                auth_username: username.to_string(),
+                auth_password: password.to_string(),
+                auth_token_secret: "test-secret".to_string(),
+                token_ttl_hours: 24.0,
+            }),
+        }
     }
 
     fn auth_headers(state: &AppState) -> HeaderMap {
@@ -1381,6 +1485,103 @@ mod tests {
         let unauthorized = list_characters(State(state.clone()), HeaderMap::new(), Query(HashMap::new())).await.unwrap_err();
         assert_eq!(unauthorized.status, StatusCode::UNAUTHORIZED);
         assert_eq!(unauthorized.code, "unauthorized");
+    }
+
+    #[tokio::test]
+    async fn login_rate_limit_blocks_after_five_failures_with_429() {
+        let db = TempDb::new();
+        let username = format!("limit_{}", random_hex(8));
+        let state = state_with_auth(&db, &username, "testpass");
+        // 请求体校验失败不计入失败次数。
+        for _ in 0..6 {
+            let err = login(State(state.clone()), Json(LoginRequest {
+                username: username.clone(), password: String::new(),
+            })).await.unwrap_err();
+            assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(err.code, "validation_error");
+        }
+        for attempt in 0..LOGIN_FAILURE_LIMIT {
+            let err = login(State(state.clone()), Json(LoginRequest {
+                username: username.clone(), password: "wrong".to_string(),
+            })).await.unwrap_err();
+            assert_eq!(err.status, StatusCode::UNAUTHORIZED, "wrong attempt {attempt}");
+            assert_eq!(err.code, "invalid_credentials");
+        }
+        let blocked = login(State(state.clone()), Json(LoginRequest {
+            username: username.clone(), password: "testpass".to_string(),
+        })).await.unwrap_err();
+        assert_eq!(blocked.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(blocked.code, "too_many_attempts");
+        assert_eq!(blocked.message, "登录尝试过于频繁，请稍后再试。");
+    }
+
+    #[tokio::test]
+    async fn login_rate_limit_resets_on_success_and_isolates_usernames() {
+        let db = TempDb::new();
+        let user_a = format!("limit_a_{}", random_hex(8));
+        let user_b = format!("limit_b_{}", random_hex(8));
+        let state_a = state_with_auth(&db, &user_a, "testpass");
+        let state_b = state_with_auth(&db, &user_b, "testpass");
+
+        for attempt in 0..4 {
+            let attempted = if attempt % 2 == 0 { format!("  {}  ", user_a.to_uppercase()) } else { user_a.clone() };
+            let err = login(State(state_a.clone()), Json(LoginRequest {
+                username: attempted, password: "wrong".to_string(),
+            })).await.unwrap_err();
+            assert_eq!(err.status, StatusCode::UNAUTHORIZED, "wrong attempt {attempt}");
+        }
+        let Json(ok) = login(State(state_a.clone()), Json(LoginRequest {
+            username: user_a.clone(), password: "testpass".to_string(),
+        })).await.unwrap();
+        assert!(!ok["token"].as_str().unwrap().is_empty());
+        // 成功后计数清零：再次 4 次错误仍都返回 401，而不是触发 429。
+        for attempt in 0..4 {
+            let err = login(State(state_a.clone()), Json(LoginRequest {
+                username: user_a.clone(), password: "wrong".to_string(),
+            })).await.unwrap_err();
+            assert_eq!(err.status, StatusCode::UNAUTHORIZED, "post-clear wrong attempt {attempt}");
+        }
+        assert!(login(State(state_a.clone()), Json(LoginRequest {
+            username: user_a.clone(), password: "testpass".to_string(),
+        })).await.is_ok());
+
+        for _ in 0..LOGIN_FAILURE_LIMIT {
+            let err = login(State(state_a.clone()), Json(LoginRequest {
+                username: user_a.clone(), password: "wrong".to_string(),
+            })).await.unwrap_err();
+            assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        }
+        let blocked = login(State(state_a.clone()), Json(LoginRequest {
+            username: user_a.clone(), password: "testpass".to_string(),
+        })).await.unwrap_err();
+        assert_eq!(blocked.status, StatusCode::TOO_MANY_REQUESTS);
+
+        let Json(ok_b) = login(State(state_b.clone()), Json(LoginRequest {
+            username: user_b.clone(), password: "testpass".to_string(),
+        })).await.unwrap();
+        assert!(!ok_b["token"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn login_rate_limit_window_expiry_key_normalization_and_store_cap() {
+        assert_eq!(login_failure_key("  Admin  "), "admin");
+        let base = Instant::now();
+        let mut store = LoginFailureStore::default();
+        for _ in 0..LOGIN_FAILURE_LIMIT {
+            record_login_failure(&mut store, "admin", base);
+        }
+        assert!(login_is_limited(&mut store, "admin", base));
+        assert!(login_is_limited(&mut store, "admin", base + Duration::from_secs(59)));
+        assert!(!login_is_limited(&mut store, "admin", base + LOGIN_FAILURE_WINDOW));
+        for i in 0..(LOGIN_FAILURE_MAX_ENTRIES + 8) {
+            record_login_failure(&mut store, &format!("user-{i}"), base);
+        }
+        assert!(store.entries.len() <= LOGIN_FAILURE_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn request_body_limit_constant_is_16_mib() {
+        assert_eq!(MAX_REQUEST_BODY_BYTES, 16 * 1024 * 1024);
     }
 
     #[tokio::test]

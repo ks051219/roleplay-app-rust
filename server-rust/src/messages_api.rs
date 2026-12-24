@@ -30,7 +30,7 @@ pub(crate) fn regenerate_history_rows(
     user_created_at: &str,
 ) -> Result<Vec<(String, String)>, ApiError> {
     let sql = format!(
-        "SELECT m.role, m.content FROM messages m \
+        "SELECT m.role, m.content, m.created_at FROM messages m \
          WHERE m.chat_id = ? AND m.character_id = ? AND m.role IN ('user','assistant') \
            AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?)) \
            AND {} ORDER BY m.created_at ASC, m.id ASC",
@@ -39,11 +39,11 @@ pub(crate) fn regenerate_history_rows(
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(
         params![chat_id, character_id, user_created_at, user_created_at, user_id],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
     )?.collect::<Result<Vec<_>, _>>()?;
-    Ok(rows.into_iter().filter_map(|(role, text)| {
+    Ok(rows.into_iter().filter_map(|(role, text, created_at)| {
         let (clean, _) = clean_message_content(text, None);
-        if clean.trim().is_empty() { None } else { Some((role, clean)) }
+        if clean.trim().is_empty() { None } else { Some((role, crate::prompt::format_history_message(&created_at, &clean))) }
     }).collect())
 }
 
@@ -146,7 +146,7 @@ pub async fn regenerate(State(state): State<AppState>, headers: HeaderMap, AxumP
     let temperature = gen.get("temperature").and_then(Value::as_f64)
         .unwrap_or_else(|| env::var("MAIN_LLM_TEMPERATURE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.8));
     let (body_json, _channel) = crate::chat::chat_completion_with_phi_fallback("main", None, &history, Some(regen_input_budget), |ch, msgs| {
-        let mut payload = json!({"model": ch.default_model, "messages": msgs, "stream": false, "temperature": temperature});
+        let mut payload = json!({"model": ch.default_model, "messages": crate::prompt::strip_internal_message_markers(msgs), "stream": false, "temperature": temperature});
         if ch.max_tokens_field == "max_completion_tokens" {
             payload["max_completion_tokens"] = json!(max_tokens);
         } else {
@@ -544,6 +544,8 @@ mod tests {
 
         let history = regenerate_history_rows(&conn, "chat-1", "c1", "zzz", "2999-01-01T00:00:00.000Z").unwrap();
         let text = history.iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("] 用户消息D1"), "重新生成历史应带消息时间前缀");
+        assert!(text.contains("] 重新生成后的正常回复"));
         assert!(text.contains("用户消息D1"));
         assert!(text.contains("重新生成后的正常回复"), "正常新版本应进入后续历史");
         assert!(!text.contains("对不起，我是 AI，不能继续"), "失败版本不得进入后续历史");
@@ -626,7 +628,9 @@ mod tests {
         let msgs = payloads[0]["messages"].as_array().unwrap();
         let all: String = msgs.iter().filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n");
         assert!(all.contains("今天吃什么"));
-        let system = msgs.iter().find(|m| m["role"].as_str() == Some("system")).and_then(|m| m["content"].as_str()).unwrap_or("");
+        let system_full: String = msgs.iter().filter(|m| m["role"].as_str() == Some("system"))
+            .filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n");
+        let system = system_full.as_str();
         let non_adult = crate::prompt::non_adult_content_line().unwrap();
         assert!(system.contains(non_adult.as_str()), "普通聊天重新生成应恢复注入 non_adult_line");
         assert!(system.contains("[内容模式]") && !system.contains("内容模式：成人向（18+）"));

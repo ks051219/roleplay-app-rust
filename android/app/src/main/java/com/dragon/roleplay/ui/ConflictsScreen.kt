@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -29,7 +31,7 @@ fun ConflictsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     suspend fun reload() {
         when (val r = vm.api.conflicts(cid)) {
             is ApiResult.Success -> { items.clear(); items.addAll(Models.conflicts(r.body)); loaded = true }
-            is ApiResult.Failure -> { loaded = true; vm.show("${r.code}: ${r.message}") }
+            is ApiResult.Failure -> { loaded = true; vm.show("${userErrorText(r.code, r.message)}") }
         }
     }
     LaunchedEffect(cid) { reload() }
@@ -38,7 +40,7 @@ fun ConflictsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
         TextButton(onClick = { showAdd = true }) { Text("＋ 记录", color = Wx.Green, fontSize = 12.sp) }
     }) { modifier ->
         Column(modifier.fillMaxSize().background(Wx.Bg)) {
-            Text("未解决的争执会作为情绪背景进入提示词；标记和好后就不再影响对话。",
+            Text("还没和好的事会被当作情绪背景带给 AI；标成“已和好”后就不再影响聊天。",
                 fontSize = 11.sp, color = Wx.Sub, lineHeight = 17.sp,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
             LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp),
@@ -51,7 +53,7 @@ fun ConflictsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(c.title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
                                     color = Wx.Text, modifier = Modifier.weight(1f))
-                                Text(if (c.status == "open") "未解决" else "已和好", fontSize = 10.sp,
+                                Text(if (c.status == "open") "还没和好" else "已和好", fontSize = 10.sp,
                                     color = if (c.status == "open") Wx.Danger else Wx.GreenDark)
                             }
                             if (c.detail.isNotBlank()) Text(c.detail, fontSize = 12.sp, color = Wx.Sub,
@@ -62,14 +64,14 @@ fun ConflictsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                                 if (c.status == "open") {
                                     TextButton(onClick = { resolving = c }) {
-                                        Text("标记和好", fontSize = 12.sp, color = Wx.Green)
+                                        Text("标为已和好", fontSize = 12.sp, color = Wx.Green)
                                     }
                                 }
                                 TextButton(onClick = {
                                     scope.launch {
                                         when (val r = vm.api.deleteConflict(cid, c.id)) {
                                             is ApiResult.Success -> { vm.show("已删除"); reload() }
-                                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                                         }
                                     }
                                 }) { Text("删除", fontSize = 12.sp, color = Wx.Danger) }
@@ -95,14 +97,14 @@ fun ConflictsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     label = { Text("为了什么争执", fontSize = 12.sp) }, singleLine = true,
                     modifier = Modifier.widthIn(max = dialogInputWidth("为了什么争执")))
                 WxTextField(value = detail, onValueChange = { detail = it.take(2000) },
-                    label = { Text("经过（可选）", fontSize = 12.sp) }, minLines = 3,
+                    label = { Text("经过（可不填）", fontSize = 12.sp) }, minLines = 3,
                     modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
             } },
             confirmButton = { TextButton(enabled = title.isNotBlank(), onClick = {
                 scope.launch {
                     when (val r = vm.api.createConflict(cid, title.trim(), detail.trim())) {
                         is ApiResult.Success -> { showAdd = false; vm.show("已记录"); reload() }
-                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                        is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                     }
                 }
             }) { Text("保存", color = Wx.Green) } },
@@ -117,14 +119,14 @@ fun ConflictsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
             text = { Column {
                 Text("「${target.title}」", fontSize = 12.sp, color = Wx.Sub)
                 WxTextField(value = resolution, onValueChange = { resolution = it.take(1000) },
-                    label = { Text("和好经过（可选）", fontSize = 12.sp) }, minLines = 3,
+                    label = { Text("是怎么和好的（可不填）", fontSize = 12.sp) }, minLines = 3,
                     modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
             } },
             confirmButton = { TextButton(onClick = {
                 scope.launch {
                     when (val r = vm.api.updateConflict(cid, target.id, "resolved", resolution.trim())) {
-                        is ApiResult.Success -> { resolving = null; vm.show("已标记和好"); reload() }
-                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                        is ApiResult.Success -> { resolving = null; vm.show("已标为和好"); reload() }
+                        is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                     }
                 }
             }) { Text("确定和好", color = Wx.Green) } },

@@ -116,6 +116,7 @@ CREATE TABLE character_states (
   character_id   TEXT PRIMARY KEY REFERENCES characters(id) ON DELETE RESTRICT,
   current_status TEXT NOT NULL DEFAULT '',
   life_line      TEXT NOT NULL DEFAULT '',
+  status_updated_at TEXT,
   updated_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
@@ -129,6 +130,10 @@ CREATE TABLE characters (
   nsfw_enabled   INTEGER NOT NULL DEFAULT 0,
   seed_json      TEXT NOT NULL DEFAULT '{}',
   post_history_instructions TEXT NOT NULL DEFAULT '',
+  creator        TEXT NOT NULL DEFAULT '',
+  character_version TEXT NOT NULL DEFAULT '',
+  tags_json      TEXT NOT NULL DEFAULT '[]',
+  creator_notes  TEXT NOT NULL DEFAULT '',
   relation_stage TEXT NOT NULL DEFAULT '初识',
   training_stage TEXT NOT NULL DEFAULT '未服',
   heart_defense_stage TEXT NOT NULL DEFAULT '戒备',
@@ -149,6 +154,7 @@ CREATE TABLE chats (
   theater_stage TEXT NOT NULL DEFAULT '试探',
   theater_status TEXT NOT NULL DEFAULT '',
   ended_at     TEXT,
+  state_initialized INTEGER NOT NULL DEFAULT 0,
   created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   updated_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
@@ -414,6 +420,7 @@ CREATE TABLE world_entries (
   probability       INTEGER NOT NULL DEFAULT 100 CHECK (probability BETWEEN 0 AND 100),
   insert_depth      INTEGER NOT NULL DEFAULT 4 CHECK (insert_depth BETWEEN 0 AND 100),
   insert_position   INTEGER NOT NULL DEFAULT 0 CHECK (insert_position BETWEEN 0 AND 7),
+  insert_role       TEXT NOT NULL DEFAULT 'system' CHECK (insert_role IN ('system', 'user', 'assistant')),
   group_name        TEXT NOT NULL DEFAULT '',
   group_weight      INTEGER NOT NULL DEFAULT 100 CHECK (group_weight BETWEEN 1 AND 10000),
   UNIQUE (character_id, uid)

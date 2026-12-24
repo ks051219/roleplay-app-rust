@@ -70,11 +70,17 @@ class ProactiveWorker(private val ctx: Context, params: WorkerParameters) : Coro
     override suspend fun doWork(): Result {
         val store = TokenStore(applicationContext)
         if (store.token.isNullOrBlank()) return Result.success()
-        // 内嵌（本机回环）模式下服务端随界面进程存活：本进程没有已启动的内嵌服务时请求必然失败，
-        // 直接返回成功而不是重试，避免进程被系统回收后每轮唤醒空跑。
+        // 内嵌（本机回环）模式下服务端随界面进程存活：本进程没有已启动的内嵌服务，
+        // 或启动窗口内保存的仍是旧端口时，直接成功返回，避免请求旧地址并反复重试。
         val saved = store.savedBaseUrl
-        if (saved != null && TokenStore.isLoopbackBaseUrl(saved) && !LocalServer.isRunningInProcess()) {
-            return Result.success()
+        // 未保存地址时 ApiClient 也会回落到默认回环地址，同样要核对当前缓存端口。
+        val targetBase = saved ?: TokenStore.DEFAULT_BASE_URL
+        if (TokenStore.isLoopbackBaseUrl(targetBase)) {
+            val current = LocalServer.currentBaseUrl()
+            if (!LocalServer.isRunningInProcess() || current == null ||
+                TokenStore.normalizeBaseUrl(targetBase) != TokenStore.normalizeBaseUrl(current)) {
+                return Result.success()
+            }
         }
         val api = Api(ApiClient(store))
         val result = api.characters()

@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -32,7 +34,7 @@ fun GrowthWeeklyScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     suspend fun reload() {
         when (val r = vm.api.weeklyReport(cid)) {
             is ApiResult.Success -> report = Models.weeklyReport(r.body)
-            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
         }
         loaded = true
     }
@@ -64,11 +66,11 @@ fun GrowthWeeklyScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 }
                 Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     WeeklyMetric("新增记忆", "${d.newMemoryCount}", Modifier.weight(1f))
-                    WeeklyMetric("成长事件", "${d.eventCount}", Modifier.weight(1f))
+                    WeeklyMetric("重要事件", "${d.eventCount}", Modifier.weight(1f))
                 }
                 Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     WeeklyMetric("前情提要", "${d.newSummaryCount}", Modifier.weight(1f))
-                    WeeklyMetric("进行中目标", "${d.activeGoals}", Modifier.weight(1f))
+                    WeeklyMetric("进行中的目标", "${d.activeGoals}", Modifier.weight(1f))
                 }
                 if (d.highlights.isNotEmpty()) {
                     WeeklySectionTitle("这一周")
@@ -101,7 +103,7 @@ fun GrowthWeeklyScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     }
                 }
                 if (d.events.isNotEmpty()) {
-                    WeeklySectionTitle("最近事件")
+                    WeeklySectionTitle("最近发生的事")
                     d.events.forEach { event ->
                         Surface(shape = RoundedCornerShape(10.dp), color = Color.White,
                             modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)) {

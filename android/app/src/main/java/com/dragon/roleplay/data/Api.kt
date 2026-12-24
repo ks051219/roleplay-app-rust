@@ -6,6 +6,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import okhttp3.Call
 
+internal fun growthCheckupPath(characterId: String): String =
+    "/api/characters/$characterId/growth/checkup"
+
 /** 唯一的网络出口：所有路径与 API.md v3.3 对齐；本层不做任何业务判定。 */
 class Api(private val client: ApiClient) {
     private fun q(vararg pairs: Pair<String, String?>): String = pairs
@@ -20,6 +23,10 @@ class Api(private val client: ApiClient) {
     )
 
     suspend fun characters(limit: Int = 50): ApiResult = client.execute("GET", "/api/characters?limit=$limit")
+
+    /** 读取单个角色详情（含导入角色卡的作者、版本、全部标签与作者备注）。 */
+    suspend fun character(characterId: String): ApiResult =
+        client.execute("GET", "/api/characters/$characterId")
 
     /** 读取角色卡后置指令（PHI）与年龄锁定状态。 */
     suspend fun postHistory(characterId: String): ApiResult =
@@ -65,6 +72,59 @@ class Api(private val client: ApiClient) {
             put("name", name); put("age", age); put("seed", seedJson(seed)); put("gender", gender)
         }
         return client.execute("POST", "/api/characters", body.toString())
+    }
+
+    private fun structuredProfileBody(
+        name: String, age: Int, gender: String, relation: String, profession: String,
+        personalities: List<String>, supplement: String,
+    ): JSONObject = JSONObject().apply {
+        if (name.isNotBlank()) put("name", name.trim())
+        if (age in 1..130) put("age", age)
+        if (gender.isNotBlank()) put("gender", gender)
+        put("relation", relation.trim())
+        put("profession", profession.trim())
+        put("personalities", JSONArray(personalities.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(3)))
+        put("supplement", supplement.trim())
+    }
+
+    suspend fun seedDraftV2(
+        name: String, age: Int, gender: String, relation: String, profession: String,
+        personalities: List<String>, supplement: String,
+    ): ApiResult = client.execute(
+        "POST", "/api/characters/seed-draft",
+        structuredProfileBody(name, age, gender, relation, profession, personalities, supplement).toString(),
+        longRunning = true,
+    )
+
+    suspend fun generateSeedName(
+        name: String, age: Int, gender: String, relation: String, profession: String,
+        personalities: List<String>, supplement: String,
+    ): ApiResult = client.execute(
+        "POST", "/api/characters/seed-name",
+        structuredProfileBody(name, age, gender, relation, profession, personalities, supplement).toString(),
+        longRunning = true,
+    )
+
+    suspend fun seedInspirations(
+        name: String, age: Int, gender: String, relation: String, profession: String,
+        personalities: List<String>, supplement: String, count: Int = 3,
+    ): ApiResult = client.execute(
+        "POST", "/api/characters/seed-inspirations",
+        structuredProfileBody(name, age, gender, relation, profession, personalities, supplement)
+            .put("count", count.coerceIn(1, 3)).toString(),
+        longRunning = true,
+    )
+
+    suspend fun regenerateSeedField(
+        field: String, seed: SeedDraft, index: Int? = null, currentValue: String? = null,
+    ): ApiResult {
+        val body = JSONObject().apply {
+            put("field", field)
+            put("seed", seedJson(seed))
+            if (index != null) put("index", index)
+            if (!currentValue.isNullOrBlank()) put("current_value", currentValue)
+        }
+        return client.execute("POST", "/api/characters/seed-regenerate", body.toString(), longRunning = true)
     }
 
     suspend fun patchCharacter(characterId: String, nsfwEnabled: Boolean? = null, age: Int? = null): ApiResult {
@@ -271,12 +331,17 @@ class Api(private val client: ApiClient) {
     suspend fun characterState(characterId: String): ApiResult =
         client.execute("GET", "/api/characters/$characterId/state")
 
+    /**
+     * currentStatus 传空串表示清除手动覆盖，让服务端回到自动作息/聊天状态。
+     * sendCurrentStatus=false 时请求省略 current_status，后端会保留原值与原时间戳。
+     */
     suspend fun setCharacterState(characterId: String, currentStatus: String, lifeLine: String,
                                   emotion: String? = null, location: String? = null,
                                   activity: String? = null, energy: Int? = null,
-                                  availability: String? = null): ApiResult {
+                                  availability: String? = null, sendCurrentStatus: Boolean = true): ApiResult {
         val body = JSONObject().apply {
-            put("current_status", currentStatus); put("life_line", lifeLine)
+            if (sendCurrentStatus) put("current_status", currentStatus)
+            put("life_line", lifeLine)
             if (emotion != null) put("emotion", emotion)
             if (location != null) put("location", location)
             if (activity != null) put("activity", activity)
@@ -374,6 +439,10 @@ class Api(private val client: ApiClient) {
     suspend fun growth(characterId: String): ApiResult =
         client.execute("GET", "/api/characters/$characterId/growth")
 
+    /** 角色养成体检报告（只读，不触发模型生成）。 */
+    suspend fun growthCheckup(characterId: String): ApiResult =
+        client.execute("GET", growthCheckupPath(characterId))
+
     suspend fun storyTime(characterId: String, days: Double): ApiResult =
         client.execute("POST", "/api/characters/$characterId/growth/story-time",
             ApiClient.jsonBody("days" to days))
@@ -454,6 +523,9 @@ class Api(private val client: ApiClient) {
 
     suspend fun openings(characterId: String): ApiResult =
         client.execute("GET", "/api/characters/$characterId/openings")
+
+    suspend fun generateOpening(characterId: String): ApiResult =
+        client.execute("POST", "/api/characters/$characterId/openings/generate", "{}", longRunning = true)
 
     suspend fun createOpening(characterId: String, title: String, content: String): ApiResult =
         client.execute("POST", "/api/characters/$characterId/openings",
@@ -544,7 +616,7 @@ class Api(private val client: ApiClient) {
     suspend fun importTavernCard(
         card: JSONObject, gender: String, worldbook: JSONObject? = null,
         nameOverride: String? = null, age: Int = 25, nsfwEnabled: Boolean = false,
-        replaceWorld: Boolean = false,
+        replaceWorld: Boolean = false, worldMode: String = TavernImportPolicy.MODE_CARD,
     ): ApiResult {
         val overrides = JSONObject().apply {
             if (!nameOverride.isNullOrBlank()) put("name", nameOverride.trim())
@@ -557,6 +629,7 @@ class Api(private val client: ApiClient) {
             if (worldbook != null) put("worldbook", worldbook)
             put("overrides", overrides)
             put("replace_world", replaceWorld)
+            put("world_mode", TavernImportPolicy.effectiveWorldMode(worldMode, worldbook != null))
         }
         return client.execute("POST", "/api/characters/import", body.toString())
     }

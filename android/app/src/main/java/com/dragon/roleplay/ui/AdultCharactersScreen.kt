@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -53,7 +55,7 @@ fun AdultCharactersScreen(vm: AppViewModel, nav: NavHostController) {
                 items.clear()
                 items.addAll(Models.characters(r.body))
             }
-            is ApiResult.Failure -> loadError = "${r.code}: ${r.message}"
+            is ApiResult.Failure -> loadError = "${userErrorText(r.code, r.message)}"
         }
         loading = false
     }
@@ -67,7 +69,7 @@ fun AdultCharactersScreen(vm: AppViewModel, nav: NavHostController) {
             TextButton(onClick = { nav.popBackStack() }, modifier = Modifier.align(Alignment.CenterStart)) {
                 Text("‹", fontSize = 30.sp, color = Wx.Text)
             }
-            Text("深度角色", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Wx.Text,
+            Text("按角色管理", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, color = Wx.Text,
                 modifier = Modifier.align(Alignment.Center))
         }
         if (!adultUnlocked) {
@@ -75,7 +77,7 @@ fun AdultCharactersScreen(vm: AppViewModel, nav: NavHostController) {
                 modifier = Modifier.padding(16.dp))
         } else {
             Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("管理每个角色的深度内容开关与角色卡后置指令（PHI）", fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.weight(1f))
+                Text("管理每个角色的深度内容开关和角色卡补充指令（PHI）", fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.weight(1f))
                 TextButton(onClick = { scope.launch { reload() } }, enabled = !loading) {
                     Text("刷新", fontSize = 12.sp, color = Wx.Sub)
                 }
@@ -151,7 +153,7 @@ private fun AdultCharacterCard(vm: AppViewModel, c: Character, onNsfwSaved: (Boo
                         phiLoaded = true
                     }
                 }
-                is ApiResult.Failure -> phiError = "${r.code}: ${r.message}"
+                is ApiResult.Failure -> phiError = "${userErrorText(r.code, r.message)}"
             }
             phiLoading = false
         }
@@ -164,8 +166,8 @@ private fun AdultCharacterCard(vm: AppViewModel, c: Character, onNsfwSaved: (Boo
                 Text(
                     buildString {
                         append(c.age?.let { "$it 岁" } ?: "年龄未填")
-                        if (locked) append(" · 未满 18 岁或未填年龄：深度内容开关与 PHI 已锁定")
-                        else append(if (c.nsfwEnabled) " · 深度内容已允许" else " · 只写非深度内容")
+                        if (locked) append(" · 未满 18 岁或未填年龄：深度内容开关与角色卡补充指令（PHI）已锁定")
+                        else append(if (c.nsfwEnabled) " · 深度内容已允许" else " · 只写普通内容")
                     },
                     fontSize = 10.5.sp, color = Wx.Sub, lineHeight = 15.sp,
                 )
@@ -180,7 +182,7 @@ private fun AdultCharacterCard(vm: AppViewModel, c: Character, onNsfwSaved: (Boo
                                 onNsfwSaved(v)
                                 vm.show("已保存")
                             }
-                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                         }
                     }
                 },
@@ -195,15 +197,15 @@ private fun AdultCharacterCard(vm: AppViewModel, c: Character, onNsfwSaved: (Boo
                 phiError = ""
             }
         }, contentPadding = PaddingValues(0.dp)) {
-            Text(if (expanded) "收起角色卡后置指令（PHI）" else "查看/编辑角色卡后置指令（PHI）", fontSize = 12.sp, color = Wx.Green)
+            Text(if (expanded) "收起角色卡补充指令（PHI）" else "查看/编辑角色卡补充指令（PHI）", fontSize = 12.sp, color = Wx.Green)
         }
         if (expanded) {
             if (locked) {
-                Text("PHI 已锁定：未满 18 岁或未填写年龄，不能查看编辑/保存。", fontSize = 11.sp, color = Wx.Sub)
+                Text("角色卡补充指令（PHI）已锁定：未满 18 岁或未填写年龄，无法查看、编辑或保存。", fontSize = 11.sp, color = Wx.Sub)
             } else if (!phiLoaded) {
                 if (phiError.isNotBlank() || !phiLoading) {
                     if (phiError.isNotBlank()) {
-                        Text("读取 PHI 失败：$phiError（未加载成功前不会显示编辑器，也不能保存）", fontSize = 11.sp, color = Wx.Danger, lineHeight = 16.sp)
+                        Text("读取角色卡补充指令失败：$phiError（未加载成功前不会显示编辑器，也不能保存）", fontSize = 11.sp, color = Wx.Danger, lineHeight = 16.sp)
                         TextButton(onClick = {
                             phiError = ""
                             phiLoading = true
@@ -213,14 +215,14 @@ private fun AdultCharacterCard(vm: AppViewModel, c: Character, onNsfwSaved: (Boo
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                             Spacer(Modifier.width(8.dp))
-                            Text("正在读取 PHI…", fontSize = 11.sp, color = Wx.Sub)
+                            Text("正在读取角色卡补充指令…", fontSize = 11.sp, color = Wx.Sub)
                         }
                     }
                 } else {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.width(8.dp))
-                        Text("正在读取 PHI…", fontSize = 11.sp, color = Wx.Sub)
+                        Text("正在读取角色卡补充指令…", fontSize = 11.sp, color = Wx.Sub)
                     }
                 }
             } else {
@@ -230,7 +232,7 @@ private fun AdultCharacterCard(vm: AppViewModel, c: Character, onNsfwSaved: (Boo
                     value = draft,
                     onValueChange = { draft = it },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 140.dp, max = 320.dp),
-                    placeholder = { Text("输入角色卡后置指令（PHI），可多行；留空保存即清空", fontSize = 12.sp) },
+                    placeholder = { Text("输入角色卡补充指令（PHI），可多行；留空保存即清空", fontSize = 12.sp) },
                     enabled = !phiSaving,
                 )
                 Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -257,14 +259,14 @@ private fun AdultCharacterCard(vm: AppViewModel, c: Character, onNsfwSaved: (Boo
                                                 lockedOnServer = parsed.second
                                                 maxChars = parsed.third
                                             }
-                                            vm.show("PHI 已保存，下一轮生效")
+                                            vm.show("角色卡补充指令已保存，下一轮生效")
                                         }
-                                        is ApiResult.Failure -> vm.show("保存 PHI 失败：${r.code}: ${r.message}")
+                                        is ApiResult.Failure -> vm.show("保存补充指令失败：${userErrorText(r.code, r.message)}")
                                     }
                                     phiSaving = false
                                 }
                             },
-                        ) { Text("保存 PHI", fontSize = 12.sp, color = if (overLimit) Wx.Sub else Wx.Green) }
+                        ) { Text("保存补充指令", fontSize = 12.sp, color = if (overLimit) Wx.Sub else Wx.Green) }
                     }
                 }
             }

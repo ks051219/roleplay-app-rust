@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -22,7 +24,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 private fun formatSnapshot(raw: String): String {
-    val o = JSONObject(raw); val arr = o.optJSONArray("items") ?: return "暂无状态变量"
+    val o = JSONObject(raw); val arr = o.optJSONArray("items") ?: return "暂无当前状态项目"
     val sb = StringBuilder()
     for (i in 0 until arr.length()) {
         val it = arr.getJSONObject(i)
@@ -35,7 +37,7 @@ private fun formatSnapshot(raw: String): String {
         }
         if (text.isNotBlank()) sb.append(label).append("：").append(text).append("\n")
     }
-    return sb.toString().trim().ifEmpty { "暂无状态变量" }
+    return sb.toString().trim().ifEmpty { "暂无当前状态项目" }
 }
 
 @Composable
@@ -54,7 +56,7 @@ fun ChatSettingsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
         scope.launch {
             when (val r = vm.api.getState(cid)) {
                 is ApiResult.Success -> { stateText = formatSnapshot(r.body); statusOpen = true }
-                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
             }
         }
     }
@@ -66,30 +68,30 @@ fun ChatSettingsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
             Column(Modifier.fillMaxWidth().background(Color.White, RoundedCornerShape(14.dp))) {
                 ChatSettingRow("当前状态", "只读查看状态快照") { openStatus() }
                 HorizontalDivider(color = Color(0xFFF2F2F2))
-                ChatSettingRow("前情提要", "章节摘要") { nav.navigate(Routes.summaries(cid)) }
+                ChatSettingRow("前情提要", "前情提要") { nav.navigate(Routes.summaries(cid)) }
                 HorizontalDivider(color = Color(0xFFF2F2F2))
-                ChatSettingRow("状态与生活线", "当前状态 / 生活线") { nav.navigate(Routes.characterState(cid)) }
+                ChatSettingRow("当前状态与近况", "当前状态 / 近况") { nav.navigate(Routes.characterState(cid)) }
                 HorizontalDivider(color = Color(0xFFF2F2F2))
-                ChatSettingRow("此刻与生活线", "作息 / 当前状态") { nav.navigate(Routes.life(cid)) }
+                ChatSettingRow("此刻与近况", "作息安排 / 当前状态") { nav.navigate(Routes.life(cid)) }
                 HorizontalDivider(color = Color(0xFFF2F2F2))
-                ChatSettingRow("角色关系网", "独立关系") { nav.navigate(Routes.relations(cid)) }
+                ChatSettingRow("她和其他人的关系", "她对别人的看法") { nav.navigate(Routes.relations(cid)) }
                 HorizontalDivider(color = Color(0xFFF2F2F2))
-                ChatSettingRow("人格", "当前人格与版本") { nav.navigate(Routes.persona(cid)) }
+                ChatSettingRow("她的性格", "角色资料（作者 / 版本 / 标签）与性格修改记录") { nav.navigate(Routes.persona(cid)) }
                 HorizontalDivider(color = Color(0xFFF2F2F2))
                 ChatSettingRow("记忆", "角色记住的事") { nav.navigate(Routes.memories(cid)) }
                 HorizontalDivider(color = Color(0xFFF2F2F2))
-                ChatSettingRow("世界书", "设定与规则") { nav.navigate(Routes.world(cid)) }
+                ChatSettingRow("背景设定（世界书）", "人物、世界和规则") { nav.navigate(Routes.world(cid)) }
                 HorizontalDivider(color = Color(0xFFF2F2F2))
                 ChatSettingRow("快捷回复", "常用句子") { nav.navigate(Routes.quickReplies(cid)) }
                 HorizontalDivider(color = Color(0xFFF2F2F2))
-                ChatSettingRow("主动消息设置", "频率 / 静音时段") { nav.navigate(Routes.proactive(cid)) }
+                ChatSettingRow("她主动发消息的设置", "频率 / 不打扰的时间") { nav.navigate(Routes.proactive(cid)) }
             }
             Spacer(Modifier.height(10.dp))
             Column(Modifier.fillMaxWidth().background(Color.White, RoundedCornerShape(14.dp))) {
                 Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("默契模式", fontSize = 13.5.sp, color = Wx.Text, fontWeight = FontWeight.Medium)
-                        Text("普通成长轴，可随时开关", fontSize = 10.5.sp, color = Wx.Sub)
+                        Text("普通成长阶段，可随时开关", fontSize = 10.5.sp, color = Wx.Sub)
                     }
                     Switch(checked = trainOn, onCheckedChange = {
                         trainOn = it
@@ -100,7 +102,7 @@ fun ChatSettingsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 Row(Modifier.fillMaxWidth().clickable { clearOpen = true }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("清空聊天记录", fontSize = 13.5.sp, color = Wx.Danger, fontWeight = FontWeight.Medium)
-                        Text("删除该角色全部聊天消息与旧版本，保留角色、人格、世界书、成长数据", fontSize = 10.5.sp, color = Wx.Sub)
+                        Text("删除该角色全部聊天消息与回复修改记录，保留角色、性格、背景设定、成长记录", fontSize = 10.5.sp, color = Wx.Sub)
                     }
                     Text("›", fontSize = 18.sp, color = Wx.Sub)
                 }
@@ -113,7 +115,7 @@ fun ChatSettingsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
         WxAlertDialog(
             onDismissRequest = { statusOpen = false }, containerColor = Color.White,
             title = { Text("当前状态") },
-            text = { Text(stateText ?: "暂无状态变量", fontSize = 13.sp, lineHeight = 20.sp, color = Wx.Text) },
+            text = { Text(stateText ?: "暂无当前状态项目", fontSize = 13.sp, lineHeight = 20.sp, color = Wx.Text) },
             confirmButton = { TextButton(onClick = { statusOpen = false }) { Text("关闭", color = Wx.Green) } },
         )
     }
@@ -121,7 +123,7 @@ fun ChatSettingsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
         WxAlertDialog(
             onDismissRequest = { clearOpen = false }, containerColor = Color.White,
             title = { Text("清空聊天记录") },
-            text = { Text("将删除这个角色的全部聊天消息与旧版本、轮次记录和未完成的抽取任务。角色、人格、世界书、成长数据保留；清空后不可恢复。", fontSize = 13.sp, lineHeight = 20.sp, color = Wx.Text) },
+            text = { Text("会删除和这个角色的全部聊天、回复修改记录、对话回合，以及还没做完的后台整理；角色、性格、背景设定和成长记录会保留。清空后不能恢复。", fontSize = 13.sp, lineHeight = 20.sp, color = Wx.Text) },
             confirmButton = {
                 TextButton(enabled = !busy, onClick = {
                     if (busy) return@TextButton
@@ -140,10 +142,10 @@ fun ChatSettingsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                                     android.util.Log.w("Roleplay", "clear message cache failed: ${e.javaClass.simpleName}")
                                 }
                                 busy = false; clearOpen = false
-                                vm.show(if (cacheDeleted) "聊天记录已清空" else "服务端已清空，本地缓存清理失败")
+                                vm.show(if (cacheDeleted) "聊天记录已清空" else "聊天记录已清空，但手机上的临时记录还没清掉")
                                 nav.popBackStack()
                             }
-                            is ApiResult.Failure -> { busy = false; vm.show("${r.code}: ${r.message}") }
+                            is ApiResult.Failure -> { busy = false; vm.show("${userErrorText(r.code, r.message)}") }
                         }
                     }
                 }) { Text("清空", color = Wx.Danger) }

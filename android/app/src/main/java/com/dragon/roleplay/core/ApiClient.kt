@@ -91,6 +91,9 @@ class ApiClient(private val tokenStore: TokenStore) {
     ): ApiResult =
         withContext(Dispatchers.IO) {
             try {
+                if (TokenStore.isInsecureRemoteHttp(tokenStore.baseUrl)) {
+                    return@withContext ApiResult.Failure(0, "insecure_base_url", "远程服务器需要使用 HTTPS 地址。")
+                }
                 val request = buildRequest(method, path, body)
                 android.util.Log.i("Roleplay", "api $method ${request.url}")
                 val client = when {
@@ -139,7 +142,7 @@ class ApiClient(private val tokenStore: TokenStore) {
         fun bodyOf(result: ApiResult): String? = (result as? ApiResult.Success)?.body
 
         fun errorOf(result: ApiResult): String = when (result) {
-            is ApiResult.Failure -> "${result.code}: ${result.message}"
+            is ApiResult.Failure -> userErrorText(result)
             is ApiResult.Success -> "HTTP ${result.status}"
         }
     }

@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -32,7 +34,7 @@ fun MilestonesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     suspend fun reload() {
         when (val r = vm.api.milestones(cid)) {
             is ApiResult.Success -> { items.clear(); items.addAll(Models.milestones(r.body)); loaded = true }
-            is ApiResult.Failure -> { loaded = true; vm.show("${r.code}: ${r.message}") }
+            is ApiResult.Failure -> { loaded = true; vm.show("${userErrorText(r.code, r.message)}") }
         }
     }
     LaunchedEffect(cid) { reload() }
@@ -43,7 +45,7 @@ fun MilestonesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
         }
     }) { modifier ->
         Column(modifier.fillMaxSize().background(Wx.Bg)) {
-            Text("记下你们共同的重要日子；开启重复的会按年提醒，最近的一个会出现在她的背景提示里。",
+            Text("记下你们共同的重要日子；打开“每年重复”的会按年出现，最近的一个会被当作她的背景资料记得。",
                 fontSize = 11.sp, color = Wx.Sub, lineHeight = 17.sp,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
             LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp),
@@ -104,7 +106,7 @@ fun MilestonesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     WxTextField(value = date, onValueChange = { date = it.take(10) },
                         label = { Text("日期（YYYY-MM-DD）", fontSize = 12.sp) }, singleLine = true,
                         modifier = Modifier.widthIn(max = dialogInputWidth("日期（YYYY-MM-DD）")).padding(top = 8.dp))
-                    WxCheckRow("每年重复提醒", recurring) { recurring = it }
+                    WxCheckRow("每年重复", recurring) { recurring = it }
                     WxTextField(value = note, onValueChange = { note = it.take(500) },
                         label = { Text("备注（可选）", fontSize = 12.sp) }, minLines = 2,
                         modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
@@ -120,7 +122,7 @@ fun MilestonesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                         }
                         when (r) {
                             is ApiResult.Success -> { showEditor = false; vm.show("已保存"); reload() }
-                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                         }
                     }
                 }) { Text("保存", color = Wx.Green) }
@@ -137,7 +139,7 @@ fun MilestonesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 scope.launch {
                     when (val r = vm.api.deleteMilestone(cid, del.id)) {
                         is ApiResult.Success -> { vm.show("已删除"); reload() }
-                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                        is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                     }
                 }
             }) { Text("删除", color = Wx.Danger) } },

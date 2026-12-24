@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -34,7 +36,7 @@ fun StorySavesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
             loading = true
             when (val r = vm.api.storySaves(cid)) {
                 is ApiResult.Success -> saves = Models.storySaves(r.body)
-                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
             }
             loading = false
         }
@@ -47,8 +49,8 @@ fun StorySavesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
         }
     }) { modifier ->
         Column(modifier.fillMaxSize().background(Wx.Bg).padding(14.dp)) {
-            Text("$name · 存档点与剧情分支", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
-            Text("保存当前聊天与关系阶段；恢复时会复制成一条新剧情分支，不删除旧聊天。", fontSize = 11.sp, color = Wx.Sub, lineHeight = 16.sp, modifier = Modifier.padding(top = 4.dp))
+            Text("$name · 存档与新分支", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
+            Text("保存当前聊天与关系阶段；恢复时会另开一份新聊天，不会删掉原来的聊天。", fontSize = 11.sp, color = Wx.Sub, lineHeight = 16.sp, modifier = Modifier.padding(top = 4.dp))
             if (loading) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Wx.Green) }
             } else if (saves.isEmpty()) {
@@ -74,14 +76,14 @@ fun StorySavesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                                                 } catch (e: Exception) {
                                                     android.util.Log.w("Roleplay", "restore cache delete failed: ${e.javaClass.simpleName}")
                                                 }
-                                                vm.show("已恢复为新的剧情分支")
+                                                vm.show("已另开新分支")
                                                 nav.navigate(Routes.chat(cid)) { launchSingleTop = true }
                                             }
-                                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                                         }
                                         busy = false
                                     }
-                                }) { Text("恢复分支", fontSize = 12.sp) }
+                                }) { Text("另开新分支", fontSize = 12.sp) }
                             }
                             Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.End) {
                                 Text("删除存档", fontSize = 11.sp, color = Color(0xFFB45309), modifier = Modifier.clickable(enabled = !busy) {
@@ -89,7 +91,7 @@ fun StorySavesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                                         busy = true
                                         when (val r = vm.api.deleteStorySave(cid, s.id)) {
                                             is ApiResult.Success -> load()
-                                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                                         }
                                         busy = false
                                     }
@@ -118,7 +120,7 @@ fun StorySavesScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                         busy = true
                         when (val r = vm.api.createStorySave(cid, saveName.ifBlank { "剧情存档" }, saveNote)) {
                             is ApiResult.Success -> { saveDialog = false; vm.show("已保存剧情存档"); load() }
-                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                         }
                         busy = false
                     }

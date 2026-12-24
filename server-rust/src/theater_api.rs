@@ -291,6 +291,112 @@ fn validate_opening_content(raw: &str) -> Result<String, ApiError> {
     Ok(raw.to_string())
 }
 
+fn strip_opening_json_fence(content: &str) -> String {
+    let trimmed = content.trim();
+    if trimmed.starts_with("```") {
+        trimmed.split_once('\n').map(|(_, r)| r.trim().trim_end_matches("```").trim()).unwrap_or("").to_string()
+    } else { trimmed.to_string() }
+}
+
+/// AI 开场白输出必须是带标题和正文的 JSON；解析/长度校验失败时不写入开场白库。
+fn parse_ai_opening_json(raw: &str) -> Result<(String, String), ApiError> {
+    let cleaned = strip_opening_json_fence(raw);
+    let value: Value = serde_json::from_str(&cleaned)
+        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "opening_failed", "开场白生成失败，请重试"))?;
+    let title = value.get("title").and_then(Value::as_str).unwrap_or("").trim();
+    let content = value.get("content").and_then(Value::as_str).unwrap_or("").trim();
+    if title.is_empty() || content.is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_GATEWAY, "opening_failed", "开场白生成失败，请重试"));
+    }
+    let title = title.chars().take(OPENING_TITLE_MAX_CHARS).collect::<String>();
+    let content = validate_opening_content(content)
+        .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "opening_failed", "开场白生成失败，请重试"))?;
+    Ok((title, content))
+}
+
+fn ai_opening_prompt(profile: &Value, nsfw_active: bool) -> (String, String) {
+    let adult_rule = if nsfw_active {
+        "当前角色已开启深度内容：可按角色设定与场景需要自然写作；仍保持人物口吻与场景完整。"
+    } else {
+        "当前角色未开启深度内容：只写普通日常/剧情内容，不得出现露骨性描写或性行为。"
+    };
+    let system = format!("你是小剧场开场白写作助手。请根据角色资料写一段适合进入小剧场时直接使用的开场白，只输出 JSON 对象：{{\"title\":\"不超过 20 字的标题\",\"content\":\"开场白正文\"}}。正文以角色口吻或靠近角色的叙述自然开始一个具体场景，有动作、环境和情绪；不要解释规则，不要提到小剧场、系统、玩家或 AI，不要输出代码块。{adult_rule}");
+    let user = format!("角色资料：\n{}", profile.to_string());
+    (system, user)
+}
+
+/// 为指定角色生成并保存一条 AI 开场白（source='ai'）；任何生成/校验失败都不写库。
+pub async fn generate_opening(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(character_id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = require_auth(&headers, &state)?;
+    let profile_and_switch = {
+        let cid = character_id.clone();
+        crate::db_task(&state, move |conn| -> Result<(Value, bool), ApiError> {
+            let row: Option<(String, String, Option<i64>, String)> = conn.query_row(
+                "SELECT name, COALESCE(gender,'女'), age, seed_json FROM characters WHERE id=?",
+                params![cid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).optional()?;
+            let Some((name, gender, age, seed_json)) = row else {
+                return Err(ApiError::new(StatusCode::NOT_FOUND, "character_not_found", "Character not found"));
+            };
+            let nsfw_active = crate::adult_gate::character_nsfw_active(&conn, &cid)?;
+            let seed: Value = serde_json::from_str(&seed_json).unwrap_or(Value::Null);
+            Ok((json!({"name": name, "gender": gender, "age": age, "seed": seed}), nsfw_active))
+        }).await?
+    };
+    let (profile, nsfw_active) = profile_and_switch;
+    if !nsfw_active && crate::adult_gate::is_explicit_adult_content(&profile.to_string()) {
+        return Err(crate::adult_gate::adult_content_blocked_error());
+    }
+    let (system, user) = ai_opening_prompt(&profile, nsfw_active);
+    let (body, _channel) = crate::chat::chat_completion_failover("main", None, move |ch| {
+        let mut payload = json!({
+            "model": ch.default_model,
+            "messages": [{"role":"system","content":system.clone()},{"role":"user","content":user.clone()}],
+            "response_format": {"type":"json_object"},
+            "temperature": 0.8,
+            "stream": false,
+            "thinking": {"type":"disabled"},
+        });
+        if ch.max_tokens_field == "max_completion_tokens" { payload["max_completion_tokens"] = json!(1500); }
+        else { payload["max_tokens"] = json!(1500); }
+        payload
+    }).await.map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "opening_failed", "开场白生成失败，请重试"))?;
+    let raw = body.get("choices").and_then(|c| c.get(0)).and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content")).and_then(crate::chat::message_content).unwrap_or_default();
+    if !nsfw_active && crate::adult_gate::is_explicit_adult_content(&raw) {
+        return Err(crate::adult_gate::adult_content_blocked_error());
+    }
+    let (title, content) = parse_ai_opening_json(&raw)?;
+    if !nsfw_active && (crate::adult_gate::is_explicit_adult_content(&title)
+        || crate::adult_gate::is_explicit_adult_content(&content))
+    {
+        return Err(crate::adult_gate::adult_content_blocked_error());
+    }
+    let saved = {
+        let cid = character_id.clone();
+        crate::db_task(&state, move |mut conn| -> Result<Value, ApiError> {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let exists: Option<i64> = tx.query_row("SELECT 1 FROM characters WHERE id=?", params![cid], |r| r.get(0)).optional()?;
+            if exists.is_none() { return Err(ApiError::new(StatusCode::NOT_FOUND, "character_not_found", "Character not found")); }
+            let next_order: i64 = tx.query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM character_openings WHERE character_id=?", params![cid], |r| r.get(0))?;
+            let id = format!("opn_{}", random_hex(8));
+            let now = now_utc();
+            tx.execute(
+                "INSERT INTO character_openings(id,character_id,title,content,sort_order,source,created_at,updated_at) VALUES(?,?,?,?,?,'ai',?,?)",
+                params![id, cid, title, content, next_order, now, now],
+            )?;
+            let item = tx.query_row("SELECT id,title,content,sort_order,source,created_at,updated_at FROM character_openings WHERE id=?", params![id], opening_view)?;
+            tx.commit()?;
+            Ok(item)
+        }).await?
+    };
+    Ok(Json(saved))
+}
+
 pub async fn list_openings(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1098,6 +1204,145 @@ mod tests {
         assert!(clean_theater_recap(&"长".repeat(25)).is_none(), "超过24字视为细节/格式异常");
         assert!(clean_theater_recap("她脱光衣服和我做爱").is_none(), "露骨内容拒绝");
         assert!(clean_theater_recap("").is_none());
+    }
+
+    #[test]
+    fn ai_opening_json_requires_title_and_content_and_respects_limits() {
+        let (title, content) = parse_ai_opening_json("```json\n{\"title\":\"雨夜初遇\",\"content\":\"雨声落在伞面上。\"}\n```").unwrap();
+        assert_eq!(title, "雨夜初遇");
+        assert_eq!(content, "雨声落在伞面上。");
+        assert_eq!(parse_ai_opening_json("{\"title\":\"只有标题\"}").unwrap_err().code, "opening_failed");
+        assert_eq!(parse_ai_opening_json("not json").unwrap_err().code, "opening_failed");
+        let too_long = format!("{{\"title\":\"长\",\"content\":\"{}\"}}", "字".repeat(OPENING_MAX_CHARS + 1));
+        assert_eq!(parse_ai_opening_json(&too_long).unwrap_err().code, "opening_failed");
+    }
+
+    #[test]
+    fn ai_opening_prompt_includes_profile_and_obeys_character_adult_switch() {
+        let profile = json!({"name": "林夏", "gender": "女", "age": 24, "seed": {"identity": "古画修复师"}});
+        let (system_off, user_off) = ai_opening_prompt(&profile, false);
+        assert!(user_off.contains("林夏") && user_off.contains("古画修复师"));
+        assert!(system_off.contains("未开启深度内容") && system_off.contains("不得出现露骨性描写"));
+        let (system_on, _) = ai_opening_prompt(&profile, true);
+        assert!(system_on.contains("已开启深度内容"));
+        assert!(system_on.contains("title") && system_on.contains("content"));
+    }
+
+    type OpeningSeen = Arc<std::sync::Mutex<Vec<Value>>>;
+    struct OpeningEnvRestore { saved: Vec<(String, Option<String>)> }
+    impl OpeningEnvRestore {
+        fn set(pairs: Vec<(&str, String)>) -> Self {
+            let mut saved = Vec::new();
+            for (key, value) in pairs {
+                saved.push((key.to_string(), std::env::var(key).ok()));
+                std::env::set_var(key, value);
+            }
+            Self { saved }
+        }
+    }
+    impl Drop for OpeningEnvRestore {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..) {
+                match value { Some(v) => std::env::set_var(&key, v), None => std::env::remove_var(&key) }
+            }
+        }
+    }
+    fn install_opening_mock(db: &TempDb, base: &str) -> OpeningEnvRestore {
+        let providers_path = db.dir.join("opening_providers.json");
+        let keys_path = db.dir.join("opening_keys.json");
+        std::fs::write(&providers_path, json!({
+            "main": {
+                "type": "openai", "base_url": base, "api_key_env": "MAIN_API_KEY",
+                "default_model": "mock-model", "timeout_s": 5.0, "stream": false, "max_tokens_field": "max_tokens"
+            }
+        }).to_string()).unwrap();
+        std::fs::write(&keys_path, "{}").unwrap();
+        OpeningEnvRestore::set(vec![
+            ("PROVIDERS_CONFIG", providers_path.to_string_lossy().to_string()),
+            ("PROVIDER_KEYS_FILE", keys_path.to_string_lossy().to_string()),
+            ("UPSTREAM_ALLOW_PRIVATE", "1".to_string()),
+            ("MAIN_API_KEY", "sk-opening-test-key".to_string()),
+        ])
+    }
+    async fn serve_opening_mock(router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _ = tokio::spawn(async move { let _ = axum::serve(listener, router).await; });
+        format!("http://127.0.0.1:{}/v1", addr.port())
+    }
+    async fn mock_opening_ok(
+        axum::extract::State(seen): axum::extract::State<OpeningSeen>,
+        axum::Json(body): axum::Json<Value>,
+    ) -> axum::Json<Value> {
+        seen.lock().unwrap().push(body);
+        axum::Json(json!({"choices":[{"message":{"content":"{\"title\":\"雨夜初遇\",\"content\":\"周三夜里下着雨，她撑着伞从书店门口经过。\"}"}}]}))
+    }
+    async fn mock_opening_bad(
+        axum::extract::State(_seen): axum::extract::State<OpeningSeen>,
+        axum::Json(_body): axum::Json<Value>,
+    ) -> axum::Json<Value> {
+        axum::Json(json!({"choices":[{"message":{"content":"not a json opening"}}]}))
+    }
+
+    async fn mock_opening_escaped_explicit(
+        axum::extract::State(seen): axum::extract::State<OpeningSeen>,
+        axum::Json(body): axum::Json<Value>,
+    ) -> axum::Json<Value> {
+        seen.lock().unwrap().push(body);
+        axum::Json(json!({"choices":[{"message":{"content":"{\"title\":\"雨夜\",\"content\":\"\\u505a\\u7231\"}"}}]}))
+    }
+
+    #[tokio::test]
+    async fn generate_opening_saves_ai_source_with_title_and_content() {
+        let _lock = crate::chat::PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let db = TempDb::new();
+        seed(&db, 25, 0, false);
+        let st = state(&db);
+        let seen: OpeningSeen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(mock_opening_ok)).with_state(seen.clone());
+        let base = serve_opening_mock(router).await;
+        let _env = install_opening_mock(&db, &base);
+        let Json(saved) = generate_opening(State(st.clone()), headers(&st), AxumPath("c1".into())).await.unwrap();
+        assert_eq!(saved["title"].as_str(), Some("雨夜初遇"));
+        assert!(saved["content"].as_str().unwrap_or("").contains("周三夜里"));
+        assert_eq!(saved["source"].as_str(), Some("ai"));
+        let count: i64 = db.conn().query_row("SELECT COUNT(*) FROM character_openings WHERE character_id='c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2);
+        let requests = seen.lock().unwrap().clone();
+        let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("未开启深度内容"));
+    }
+
+    #[tokio::test]
+    async fn generate_opening_parse_failure_does_not_write_opening() {
+        let _lock = crate::chat::PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let db = TempDb::new();
+        seed(&db, 25, 0, false);
+        let st = state(&db);
+        let seen: OpeningSeen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(mock_opening_bad)).with_state(seen);
+        let base = serve_opening_mock(router).await;
+        let _env = install_opening_mock(&db, &base);
+        let err = generate_opening(State(st.clone()), headers(&st), AxumPath("c1".into())).await.unwrap_err();
+        assert_eq!(err.code, "opening_failed");
+        let count: i64 = db.conn().query_row("SELECT COUNT(*) FROM character_openings WHERE character_id='c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "AI 解析失败不得写入 character_openings");
+    }
+
+    #[tokio::test]
+    async fn generate_opening_blocks_escaped_json_adult_output_and_does_not_write() {
+        let _lock = crate::chat::PROVIDER_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let db = TempDb::new();
+        seed(&db, 25, 0, false);
+        let st = state(&db);
+        let seen: OpeningSeen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let router = axum::Router::new().route("/v1/chat/completions", axum::routing::post(mock_opening_escaped_explicit)).with_state(seen);
+        let base = serve_opening_mock(router).await;
+        let _env = install_opening_mock(&db, &base);
+        let err = generate_opening(State(st.clone()), headers(&st), AxumPath("c1".into())).await.unwrap_err();
+        assert_eq!(err.code, "adult_content_blocked");
+        let count: i64 = db.conn().query_row("SELECT COUNT(*) FROM character_openings WHERE character_id='c1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1, "转义后的露骨输出不得写入开场白库");
     }
 
 }

@@ -20,16 +20,16 @@ object BackgroundRunSettings {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return runCatching {
             context.startActivity(direct)
-            "已打开「忽略电池优化」确认框，请选择允许"
+            "已打开后台保持运行确认框，请选择允许"
         }.recoverCatching {
             context.startActivity(
                 Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
-            "已打开电池优化列表，请把「面具 · 对话」设为不受限制"
+            "已打开后台运行列表，请把「面具 · 对话」设为不受限制"
         }.getOrElse { t ->
-            RoleplayLog.log(context, "KEEPALIVE", "打开电池优化设置失败", t)
-            "打开系统设置失败"
+            RoleplayLog.log(context, "KEEPALIVE", "打开后台保持运行设置失败", t)
+            "打不开系统设置，请再试一次"
         }
     }
 
@@ -39,9 +39,9 @@ object BackgroundRunSettings {
                 Uri.parse("package:${context.packageName}"))
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         )
-        "已打开应用设置，可在这里允许自启动、后台活动和耗电管理"
+        "已打开系统设置，可在这里允许自启动、后台活动和耗电管理"
     }.getOrElse { t ->
-        RoleplayLog.log(context, "KEEPALIVE", "打开应用设置失败", t)
-        "打开应用设置失败"
+        RoleplayLog.log(context, "KEEPALIVE", "打不开系统设置，请再试一次", t)
+        "打不开系统设置，请再试一次"
     }
 }

@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -29,16 +31,16 @@ fun AlbumScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     suspend fun reload() {
         when (val r = vm.api.album(cid)) {
             is ApiResult.Success -> { items.clear(); items.addAll(Models.album(r.body)); loaded = true }
-            is ApiResult.Failure -> { loaded = true; vm.show("${r.code}: ${r.message}") }
+            is ApiResult.Failure -> { loaded = true; vm.show("${userErrorText(r.code, r.message)}") }
         }
     }
     LaunchedEffect(cid) { reload() }
 
-    PageScaffold("名场面回忆册", vm, nav, right = {
+    PageScaffold("回忆册", vm, nav, right = {
         TextButton(onClick = { showAdd = true }) { Text("＋ 添加", color = Wx.Green, fontSize = 12.sp) }
     }) { modifier ->
         Column(modifier.fillMaxSize().background(Wx.Bg)) {
-            Text("在聊天里长按消息也可以「收藏为名场面」；这里只做回忆收藏，不影响聊天与记忆。",
+            Text("也可以在聊天里长按一条消息，选“收藏到回忆册”；这里只收藏回忆，不影响聊天和记忆。",
                 fontSize = 11.sp, color = Wx.Sub, lineHeight = 17.sp,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
             LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp),
@@ -55,7 +57,7 @@ fun AlbumScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                                     scope.launch {
                                         when (val r = vm.api.deleteAlbum(cid, a.id)) {
                                             is ApiResult.Success -> { vm.show("已移除"); reload() }
-                                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                                         }
                                     }
                                 }) { Text("移除", fontSize = 12.sp, color = Wx.Danger) }
@@ -67,7 +69,7 @@ fun AlbumScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     }
                 }
                 if (items.isEmpty() && loaded) item {
-                    Text("还没有收藏的名场面。", fontSize = 12.sp, color = Wx.Sub,
+                    Text("还没有收藏的回忆。", fontSize = 12.sp, color = Wx.Sub,
                         modifier = Modifier.padding(20.dp))
                 }
             }
@@ -75,10 +77,10 @@ fun AlbumScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     }
 
     if (showAdd) {
-        var title by remember { mutableStateOf("名场面") }
+        var title by remember { mutableStateOf("回忆") }
         var content by remember { mutableStateOf("") }
         WxAlertDialog(onDismissRequest = { showAdd = false }, containerColor = Color.White,
-            title = { Text("添加名场面") },
+            title = { Text("添加一段回忆") },
             text = { Column {
                 WxTextField(value = title, onValueChange = { title = it.take(80) },
                     label = { Text("标题", fontSize = 12.sp) }, singleLine = true,
@@ -89,9 +91,9 @@ fun AlbumScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
             } },
             confirmButton = { TextButton(enabled = content.isNotBlank(), onClick = {
                 scope.launch {
-                    when (val r = vm.api.createAlbum(cid, title.trim().ifBlank { "名场面" }, content.trim())) {
+                    when (val r = vm.api.createAlbum(cid, title.trim().ifBlank { "回忆" }, content.trim())) {
                         is ApiResult.Success -> { showAdd = false; vm.show("已收藏"); reload() }
-                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                        is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                     }
                 }
             }) { Text("保存", color = Wx.Green) } },

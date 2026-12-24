@@ -258,30 +258,34 @@ pub async fn set_character_state(
     let value = db_task(&state, move |mut conn| {
         require_character_exists(&conn, &character_id)?;
         let old = conn.query_row(
-            "SELECT current_status,life_line,COALESCE(emotion,''),COALESCE(life_status,''),COALESCE(location,''),COALESCE(activity,''),COALESCE(energy,60),COALESCE(availability,'free') FROM character_states WHERE character_id=?",
-            params![character_id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,i64>(6)?,r.get::<_,String>(7)?))
-        ).optional()?.unwrap_or((String::new(),String::new(),String::new(),"".into(),String::new(),String::new(),60,"free".into()));
+            "SELECT current_status,life_line,COALESCE(emotion,''),COALESCE(location,''),COALESCE(activity,''),COALESCE(energy,60),COALESCE(availability,'free'),activity_updated_at,status_updated_at FROM character_states WHERE character_id=?",
+            params![character_id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?,r.get::<_,String>(6)?,r.get::<_,Option<String>>(7)?,r.get::<_,Option<String>>(8)?))
+        ).optional()?.unwrap_or((String::new(),String::new(),String::new(),String::new(),String::new(),60,"free".into(),None,None));
         let get_str = |key: &str, fallback: &str, max: usize| body.get(key).and_then(Value::as_str).map(|v| v.trim().chars().take(max).collect::<String>()).unwrap_or_else(|| fallback.to_string());
-        let status = get_str("current_status", &old.0, 200);
+        let now = now_utc();
+        // current_status 是手动覆盖：显式非空→刷新 status_updated_at；显式空白→清除覆盖与时间戳；字段缺席→原样保留。
+        let (status, status_updated) = if let Some(raw) = body.get("current_status") {
+            let trimmed: String = raw.as_str().unwrap_or("").trim().chars().take(200).collect();
+            if trimmed.is_empty() { (String::new(), None) } else { (trimmed, Some(now.clone())) }
+        } else {
+            (old.0.clone(), old.8.clone())
+        };
         let life = get_str("life_line", &old.1, 1000);
         let emotion = body.get("emotion").and_then(Value::as_str).or_else(|| body.get("mood").and_then(Value::as_str)).map(|v| v.trim().chars().take(40).collect::<String>()).unwrap_or_else(|| old.2.clone());
-        let location = get_str("location", &old.4, 120);
-        let activity = get_str("activity", &old.5, 120);
+        let location = get_str("location", &old.3, 120);
+        let activity = get_str("activity", &old.4, 120);
         let activity_changed = body.get("activity").is_some();
-        let energy = body.get("energy").and_then(Value::as_i64).unwrap_or(old.6).clamp(0, 100);
-        let availability = body.get("availability").and_then(Value::as_str).filter(|v| ["free","busy","sleeping"].contains(v)).map(str::to_string).unwrap_or_else(|| old.7.clone());
-        let now = now_utc();
-        let act_updated = if activity_changed { Some(now.clone()) } else { None };
+        let energy = body.get("energy").and_then(Value::as_i64).unwrap_or(old.5).clamp(0, 100);
+        let availability = body.get("availability").and_then(Value::as_str).filter(|v| ["free","busy","sleeping"].contains(v)).map(str::to_string).unwrap_or_else(|| old.6.clone());
+        let act_updated = if activity_changed { Some(now.clone()) } else { old.7.clone() };
         let tx = conn.transaction()?;
-        if activity_changed {
-            tx.execute("INSERT INTO character_states(character_id,current_status,life_line,emotion,life_status,location,activity,energy,availability,status_source,updated_at,activity_updated_at) VALUES(?,?,?,?,'',?,?,?,?,'manual',?,?) \
-                ON CONFLICT(character_id) DO UPDATE SET current_status=excluded.current_status, life_line=excluded.life_line, emotion=excluded.emotion, location=excluded.location, activity=excluded.activity, energy=excluded.energy, availability=excluded.availability, status_source='manual', updated_at=excluded.updated_at, activity_updated_at=excluded.activity_updated_at",
-                params![character_id, status, life, emotion, location, activity, energy, availability, now, act_updated])?;
-        } else {
-            tx.execute("INSERT INTO character_states(character_id,current_status,life_line,emotion,life_status,location,activity,energy,availability,status_source,updated_at) VALUES(?,?,?,?,'',?,?,?,?,'manual',?) \
-                ON CONFLICT(character_id) DO UPDATE SET current_status=excluded.current_status, life_line=excluded.life_line, emotion=excluded.emotion, location=excluded.location, energy=excluded.energy, availability=excluded.availability, status_source='manual', updated_at=excluded.updated_at",
-                params![character_id, status, life, emotion, location, activity, energy, availability, now])?;
-        }
+        // 旧 life_status/status_source 仅为历史兼容列：统一状态由 life_api::current_state_json 计算，这里不再写入或覆盖。
+        tx.execute(
+            "INSERT INTO character_states(character_id,current_status,life_line,emotion,location,activity,energy,availability,updated_at,activity_updated_at,status_updated_at) \
+             VALUES(?,?,?,?,?,?,?,?,?,?,?) \
+             ON CONFLICT(character_id) DO UPDATE SET current_status=excluded.current_status, life_line=excluded.life_line, emotion=excluded.emotion, location=excluded.location, activity=excluded.activity, energy=excluded.energy, availability=excluded.availability, updated_at=excluded.updated_at, activity_updated_at=excluded.activity_updated_at, status_updated_at=excluded.status_updated_at",
+            params![character_id, status, life, emotion, location, activity, energy, availability, now, act_updated, status_updated],
+        )?;
         tx.commit()?;
         crate::life_api::current_state_json(&conn, &character_id)
     }).await?;
@@ -1668,6 +1672,72 @@ mod tests {
             Json(json!({"nsfw_objectification_words": 123})),
         ).await;
         assert!(bad.is_err(), "非字符串词库仍应校验失败");
+    }
+
+    #[tokio::test]
+    async fn set_character_state_clears_and_preserves_manual_status_and_timestamp() {
+        let db = TempDb::new();
+        {
+            let conn = db.conn();
+            seed_character(&conn, "c1");
+            conn.execute(
+                "INSERT INTO character_states(character_id,current_status,life_line,status_updated_at,updated_at) VALUES(?,?,?,?,?)",
+                params!["c1", "上班", "旧生活线", "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z"],
+            ).unwrap();
+        }
+        let state = db.state();
+        let headers = auth_headers(&state);
+
+        // 显式传入空 current_status：清除手动覆盖与 status_updated_at，其它字段保留。
+        let Json(cleared) = set_character_state(
+            State(state.clone()), headers.clone(), AxumPath("c1".into()), Json(json!({"current_status": "   "})),
+        ).await.unwrap();
+        assert_eq!(cleared["manual_status"], "");
+        assert!(cleared["status_source"].as_str().unwrap_or("").starts_with("auto:"));
+        {
+            let conn = db.conn();
+            let (status, status_updated, life): (String, Option<String>, String) = conn.query_row(
+                "SELECT current_status, status_updated_at, life_line FROM character_states WHERE character_id='c1'",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).unwrap();
+            assert_eq!(status, "");
+            assert_eq!(status_updated, None);
+            assert_eq!(life, "旧生活线");
+        }
+
+        // 显式非空 current_status：保存并刷新 status_updated_at，manual_status 回显。
+        let Json(set) = set_character_state(
+            State(state.clone()), headers.clone(), AxumPath("c1".into()), Json(json!({"current_status": " 在开会 "})),
+        ).await.unwrap();
+        assert_eq!(set["current_status"], "在开会");
+        assert_eq!(set["manual_status"], "在开会");
+        assert_eq!(set["status_source"], "manual");
+        let first_ts: String = {
+            let conn = db.conn();
+            conn.query_row("SELECT status_updated_at FROM character_states WHERE character_id='c1'", [], |r| r.get(0)).unwrap()
+        };
+        assert!(!first_ts.is_empty());
+
+        // 请求体不含 current_status：保留旧 current_status 与旧 status_updated_at，其它字段正常更新。
+        let Json(kept) = set_character_state(
+            State(state.clone()), headers.clone(), AxumPath("c1".into()),
+            Json(json!({"life_line": "新生活线", "location": "书房"})),
+        ).await.unwrap();
+        assert_eq!(kept["current_status"], "在开会");
+        assert_eq!(kept["manual_status"], "在开会");
+        assert_eq!(kept["life_line"], "新生活线");
+        assert_eq!(kept["location"], "书房");
+        {
+            let conn = db.conn();
+            let (status, status_updated, life, location): (String, Option<String>, String, String) = conn.query_row(
+                "SELECT current_status, status_updated_at, life_line, location FROM character_states WHERE character_id='c1'",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).unwrap();
+            assert_eq!(status, "在开会");
+            assert_eq!(status_updated.as_deref(), Some(first_ts.as_str()));
+            assert_eq!(life, "新生活线");
+            assert_eq!(location, "书房");
+        }
     }
 
     #[tokio::test]

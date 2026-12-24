@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -24,9 +26,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavHostController
 import com.dragon.roleplay.core.ApiResult
+import com.dragon.roleplay.core.AvatarStore
 import com.dragon.roleplay.core.RoleplayLog
 import com.dragon.roleplay.data.Models
 import com.dragon.roleplay.data.TavernCardFile
+import com.dragon.roleplay.data.TavernImportPolicy
 import com.dragon.roleplay.data.TavernImportResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -50,8 +54,13 @@ fun ImportTavernCardScreen(vm: AppViewModel, nav: NavHostController) {
     var cardInfo by remember { mutableStateOf(Models.tavernCardInfo(JSONObject())) }
     var hasCard by remember { mutableStateOf(false) }
     var cardFile by remember { mutableStateOf("") }
+    var cardUri by remember { mutableStateOf<Uri?>(null) }
+    var cardIsPng by remember { mutableStateOf(false) }
+    var useCardAvatar by remember { mutableStateOf(true) }
     var worldbook by remember { mutableStateOf<JSONObject?>(null) }
     var worldbookFile by remember { mutableStateOf("") }
+    var worldMode by remember { mutableStateOf(TavernImportPolicy.MODE_CARD) }
+    var avatarWarning by remember { mutableStateOf("") }
     var nameInput by remember { mutableStateOf("") }
     var ageText by remember { mutableStateOf("25") }
     var gender by remember { mutableStateOf("") }
@@ -67,25 +76,31 @@ fun ImportTavernCardScreen(vm: AppViewModel, nav: NavHostController) {
                 val read = withContext(Dispatchers.IO) {
                     runCatching {
                         val fileName = queryDisplayName(ctx, uri)
-                        val obj = TavernCardFile.parseCard(readFileBytes(ctx, uri), fileName)
-                        fileName to obj
+                        val bytes = readFileBytes(ctx, uri)
+                        val obj = TavernCardFile.parseCard(bytes, fileName)
+                        Triple(fileName, obj, TavernCardFile.isPng(bytes))
                     }.onFailure { RoleplayLog.log(ctx, "IMPORT", "读取角色卡失败", it) }
                 }
-                read.onSuccess { (fileName, obj) ->
+                read.onSuccess { (fileName, obj, isPng) ->
                     val info = Models.tavernCardInfo(obj)
                     card = obj
                     cardInfo = info
                     hasCard = true
                     cardFile = fileName
+                    cardUri = uri
+                    cardIsPng = isPng
+                    useCardAvatar = true
+                    avatarWarning = ""
                     nameInput = info.name
                     ageText = "25"
                     gender = ""
                     nsfw = false
                     worldbook = null
                     worldbookFile = ""
+                    worldMode = TavernImportPolicy.MODE_CARD
                     step = 2
                 }.onFailure { e ->
-                    vm.show(e.message ?: "角色卡解析失败")
+                    vm.show("角色卡内容看不懂，请换一份文件")
                 }
             }
         }
@@ -99,18 +114,18 @@ fun ImportTavernCardScreen(vm: AppViewModel, nav: NavHostController) {
                         val fileName = queryDisplayName(ctx, uri)
                         val obj = TavernCardFile.parseWorldbook(readFileBytes(ctx, uri))
                         fileName to obj
-                    }.onFailure { RoleplayLog.log(ctx, "IMPORT", "读取世界书失败", it) }
+                    }.onFailure { RoleplayLog.log(ctx, "IMPORT", "背景设定读取失败", it) }
                 }
                 read.onSuccess { (fileName, obj) ->
                     val info = Models.tavernWorldbookInfo(obj)
                     if (info.entries == 0) {
-                        vm.show("这份世界书没有条目")
+                        vm.show("这份背景设定里没有可用的内容")
                     } else {
                         worldbook = obj
                         worldbookFile = fileName
                     }
                 }.onFailure { e ->
-                    vm.show(e.message ?: "世界书解析失败")
+                    vm.show("背景设定内容看不懂，请换一份文件")
                 }
             }
         }
@@ -119,16 +134,16 @@ fun ImportTavernCardScreen(vm: AppViewModel, nav: NavHostController) {
     fun openCardPicker() {
         runCatching { cardLauncher.launch(arrayOf(CARD_PICKER_MIME)) }
             .onFailure {
-                RoleplayLog.log(ctx, "IMPORT", "文件选择器启动失败", it)
-                vm.show("打不开文件选择器：${it.javaClass.simpleName}")
+                RoleplayLog.log(ctx, "IMPORT", "打不开文件选择窗口，请再试一次", it)
+                vm.show("打不开文件选择窗口，请再试一次")
             }
     }
 
     fun openWorldbookPicker() {
         runCatching { worldbookLauncher.launch(arrayOf(CARD_PICKER_MIME)) }
             .onFailure {
-                RoleplayLog.log(ctx, "IMPORT", "文件选择器启动失败", it)
-                vm.show("打不开文件选择器：${it.javaClass.simpleName}")
+                RoleplayLog.log(ctx, "IMPORT", "打不开文件选择窗口，请再试一次", it)
+                vm.show("打不开文件选择窗口，请再试一次")
             }
     }
 
@@ -140,22 +155,36 @@ fun ImportTavernCardScreen(vm: AppViewModel, nav: NavHostController) {
         if (name.isEmpty()) { vm.show("先填角色名"); return }
         if (name.codePointCount(0, name.length) > 40) { vm.show("角色名最多 40 个字"); return }
         if (age == null || age !in 1..130) { vm.show("年龄填 1–130"); return }
-        if (gender.isBlank()) { vm.show("先选角色性别"); return }
+        if (gender.isBlank()) { vm.show("先选她的性别"); return }
         val nsfwFinal = nsfw && age >= 18
         busy = true
         scope.launch {
-            when (val r = vm.api.importTavernCard(c, gender, worldbook, name, age, nsfwFinal)) {
+            val effectiveMode = TavernImportPolicy.effectiveWorldMode(worldMode, worldbook != null)
+            when (val r = vm.api.importTavernCard(c, gender, worldbook, name, age, nsfwFinal, worldMode = effectiveMode)) {
                 is ApiResult.Success -> {
                     val res = Models.tavernImportResult(r.body)
                     if (res == null || res.characterId.isBlank()) {
                         vm.show("导入返回格式不对")
                     } else {
+                        avatarWarning = ""
+                        if (useCardAvatar && cardIsPng && cardUri != null) {
+                            val avatarResult = AvatarStore.save(ctx, res.characterId, cardUri!!, maxInputBytes = MAX_CARD_FILE_BYTES.toLong())
+                            if (avatarResult != AvatarStore.SaveResult.SUCCESS) {
+                                avatarWarning = when (avatarResult) {
+                                    AvatarStore.SaveResult.TOO_LARGE -> "卡面图片太大，头像没有保存（角色已导入）"
+                                    AvatarStore.SaveResult.DECODE_FAILED -> "卡面图片读不出来，头像没有保存（角色已导入）"
+                                    AvatarStore.SaveResult.WRITE_FAILED -> "头像保存失败，可稍后在角色页重设（角色已导入）"
+                                    AvatarStore.SaveResult.SUCCESS -> ""
+                                }
+                            }
+                        }
                         vm.invalidateCharacters()
-                        vm.show("已导入「${res.name}」：开场白 ${res.openings} · 示例 ${res.examples} · 世界书 ${res.worldEntries}（停用 ${res.worldEntriesDisabled}）· 卡设定 ${res.cardSetEntries}")
+                        val baseMsg = "已导入「${res.name}」：小剧场开场白 ${res.openings} 条、示例对话 ${res.examples} 条、背景设定 ${res.worldEntries} 条（其中停用 ${res.worldEntriesDisabled} 条）、角色卡补充内容 ${res.cardSetEntries} 条"
+                        vm.show(if (avatarWarning.isBlank()) baseMsg else "$baseMsg；$avatarWarning")
                         result = res
                     }
                 }
-                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
             }
             busy = false
         }
@@ -166,7 +195,7 @@ fun ImportTavernCardScreen(vm: AppViewModel, nav: NavHostController) {
             TextButton(onClick = {
                 if (result == null && step > 1) step -= 1 else nav.popBackStack()
             }) { Text("‹", fontSize = 30.sp, color = Wx.Text) }
-            Text("导入酒馆角色卡", fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
+            Text("导入角色卡（酒馆格式）", fontWeight = FontWeight.SemiBold, fontSize = 15.sp,
                 color = Wx.Text, modifier = Modifier.weight(1f))
             Text("$step/3", color = Wx.Sub, fontSize = 13.sp, modifier = Modifier.padding(end = 14.dp))
         }
@@ -174,12 +203,12 @@ fun ImportTavernCardScreen(vm: AppViewModel, nav: NavHostController) {
             1 -> Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 14.dp)) {
                 Spacer(Modifier.height(8.dp))
                 Text("选择角色卡文件", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
-                Text("支持酒馆角色卡 JSON，或内嵌 chara 数据的 PNG 角色卡（tEXt / iTXt）。只读取你选的文件，不需要存储权限。",
+                Text("支持酒馆角色卡的 .json 文件，或带角色信息的 .png 图片。只会读取你选的文件，不需要额外权限。",
                     fontSize = 11.5.sp, color = Wx.Sub, lineHeight = 17.sp, modifier = Modifier.padding(top = 6.dp, bottom = 12.dp))
                 Button(onClick = { openCardPicker() }, enabled = !busy && result == null,
                     modifier = Modifier.fillMaxWidth().height(44.dp), shape = RoundedCornerShape(8.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Wx.Green)) {
-                    Text("选择 .json / .png 角色卡文件", fontSize = 14.sp)
+                    Text("选择 .json 或 .png 角色卡", fontSize = 14.sp)
                 }
                 if (hasCard && cardFile.isNotBlank()) {
                     Text("已读取：$cardFile", fontSize = 11.5.sp, color = Wx.Sub, modifier = Modifier.padding(top = 10.dp))
@@ -197,19 +226,45 @@ fun ImportTavernCardScreen(vm: AppViewModel, nav: NavHostController) {
                             Text("角色名：${cardInfo.name.ifBlank { "（卡里没有名字，下一步可填）" }}",
                                 fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
                             Text("文件：$cardFile", fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(top = 4.dp))
-                            Text(if (embedded == null) "卡内世界书：无"
-                                else "卡内世界书：${embeddedInfo.entries} 条（停用 ${embeddedInfo.disabled} 条）",
+                            if (cardInfo.creator.isNotBlank() || cardInfo.characterVersion.isNotBlank()) {
+                                Text("作者：${cardInfo.creator.ifBlank { "未填写" }} · 版本：${cardInfo.characterVersion.ifBlank { "未填写" }}",
+                                    fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(top = 4.dp))
+                            }
+                            if (cardInfo.tags.isNotEmpty()) {
+                                Text("标签：${cardInfo.tags.joinToString("、")}",
+                                    fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(top = 4.dp))
+                            }
+                            Text(if (embedded == null) "角色卡自带的背景设定：无"
+                                else "角色卡自带的背景设定：${embeddedInfo.entries} 条（其中停用 ${embeddedInfo.disabled} 条）",
                                 fontSize = 12.sp, color = Wx.Text, modifier = Modifier.padding(top = 8.dp))
                         }
                     }
                     Spacer(Modifier.height(14.dp))
-                    Text("世界书（可选）", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
-                    Text("选了外部世界书会优先使用它；不选则用卡内 character_book，没有就只导入角色卡。人妻五局这类卡没有卡内书，需要在这里选一份世界书 .json。",
-                        fontSize = 11.5.sp, color = Wx.Sub, lineHeight = 17.sp, modifier = Modifier.padding(top = 6.dp, bottom = 10.dp))
+                    Text("背景设定（可选）", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
+                    Text("先选怎么使用背景设定：只用角色卡自带的、只用你另选的文件，或者两边都保留。外部文件没有选时，按只用卡内处理。",
+                        fontSize = 11.5.sp, color = Wx.Sub, lineHeight = 17.sp, modifier = Modifier.padding(top = 6.dp, bottom = 8.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TavernImportPolicy.modes.forEach { (key, label) ->
+                            val selected = worldMode == key
+                            OutlinedButton(
+                                onClick = { worldMode = key }, enabled = !busy,
+                                modifier = Modifier.weight(1f), shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = if (selected) Wx.GreenSoft else Color.White,
+                                ),
+                            ) { Text(label, fontSize = 12.sp, color = if (selected) Wx.Green else Wx.Text) }
+                        }
+                    }
+                    if (worldbook == null && worldMode != TavernImportPolicy.MODE_CARD) {
+                        Text("还没选外部背景设定：导入时会按「只用卡内」处理。",
+                            fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(top = 6.dp))
+                    }
+                    Spacer(Modifier.height(4.dp))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = { openWorldbookPicker() }, enabled = !busy,
                             modifier = Modifier.weight(1f), shape = RoundedCornerShape(8.dp)) {
-                            Text("选择世界书 .json", fontSize = 13.sp)
+                            Text("选择背景设定文件（.json）", fontSize = 13.sp)
                         }
                         if (worldbook != null) {
                             OutlinedButton(onClick = { worldbook = null; worldbookFile = "" }, enabled = !busy,
@@ -220,15 +275,19 @@ fun ImportTavernCardScreen(vm: AppViewModel, nav: NavHostController) {
                     }
                     worldbook?.let { wb ->
                         val info = Models.tavernWorldbookInfo(wb)
-                        Text("已选世界书：$worldbookFile · ${info.entries} 条（停用 ${info.disabled} 条）",
+                        Text("已选背景设定：$worldbookFile · ${info.entries} 条（停用 ${info.disabled} 条）",
                             fontSize = 12.sp, color = Wx.Text, modifier = Modifier.padding(top = 10.dp))
                     }
                     if (worldbook == null && embedded != null) {
-                        Text("未选外部世界书：将使用卡内世界书（${embeddedInfo.entries} 条，停用 ${embeddedInfo.disabled} 条）。",
+                        Text("没有另选背景设定：会使用角色卡自带的（${embeddedInfo.entries} 条，其中停用 ${embeddedInfo.disabled} 条）。",
                             fontSize = 11.5.sp, color = Wx.Sub, modifier = Modifier.padding(top = 8.dp))
                     }
                     if (worldbook == null && embedded == null) {
-                        Text("未选世界书：只导入角色卡；之后可在角色页的世界书里再导入。",
+                        Text("没有选背景设定：只导入角色卡；之后可以在角色页的背景设定里再导入。",
+                            fontSize = 11.5.sp, color = Wx.Sub, modifier = Modifier.padding(top = 8.dp))
+                    }
+                    if (worldbook != null && embedded == null && worldMode == TavernImportPolicy.MODE_MERGE) {
+                        Text("角色卡没有自带背景设定，合并时只导入外部文件。",
                             fontSize = 11.5.sp, color = Wx.Sub, modifier = Modifier.padding(top = 8.dp))
                     }
                 }
@@ -249,12 +308,19 @@ fun ImportTavernCardScreen(vm: AppViewModel, nav: NavHostController) {
                 val info = cardInfo
                 val openingCount = remember(info) { Models.tavernCardOpeningCount(info) }
                 val exampleCount = remember(info) { Models.tavernCardExampleCount(info) }
-                val book = worldbook ?: info.characterBook
-                val bookInfo = remember(book) { Models.tavernWorldbookInfo(book) }
-                val bookSource = when {
-                    worldbook != null -> "外部文件 $worldbookFile"
-                    info.characterBook != null -> "卡内 character_book"
-                    else -> "无（只导入角色卡）"
+                val embeddedInfo = remember(info.characterBook) { Models.tavernWorldbookInfo(info.characterBook) }
+                val externalInfo = remember(worldbook) { Models.tavernWorldbookInfo(worldbook) }
+                val hasExternal = worldbook != null
+                val effectiveMode = TavernImportPolicy.effectiveWorldMode(worldMode, hasExternal)
+                val bookStub = TavernImportPolicy.worldbookSummary(
+                    worldMode, embeddedInfo.entries, embeddedInfo.disabled,
+                    externalInfo.entries, externalInfo.disabled, hasExternal,
+                )
+                val bookInfo = remember(bookStub) { Models.TavernWorldbookInfo(bookStub.entries, bookStub.disabled) }
+                val bookSource = when (effectiveMode) {
+                    TavernImportPolicy.MODE_EXTERNAL -> "外部文件 $worldbookFile"
+                    TavernImportPolicy.MODE_MERGE -> "卡内 + 外部文件 $worldbookFile"
+                    else -> if (info.characterBook != null) "角色卡自带的背景设定" else "无（只导入角色卡）"
                 }
                 val cardSetCount = remember(card) { card?.let { Models.tavernCardSetCount(it) } ?: 0 }
                 val age = ageText.toIntOrNull()
@@ -278,7 +344,7 @@ fun ImportTavernCardScreen(vm: AppViewModel, nav: NavHostController) {
                     }
                     Row(Modifier.fillMaxWidth().padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Column(Modifier.weight(1f)) {
-                            Text("角色性别（必选）", fontSize = 12.sp, color = Wx.Sub,
+                            Text("她的性别（必选）", fontSize = 12.sp, color = Wx.Sub,
                                 modifier = Modifier.padding(start = 2.dp, bottom = 2.dp))
                             ImportGenderDropdown(gender, { gender = it }, enabled = !busy && result == null)
                         }
@@ -297,24 +363,44 @@ fun ImportTavernCardScreen(vm: AppViewModel, nav: NavHostController) {
                         }
                     }
                     if (under18) {
-                        Text("未满 18 岁：只使用非深度内容，深度内容开关会锁定关闭。",
+                        Text("未满 18 岁：只使用普通内容，深度内容开关会锁住、不能打开。",
                             fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(top = 4.dp))
+                    }
+                    if (TavernImportPolicy.showCardAvatarOption(cardIsPng)) {
+                        Row(Modifier.fillMaxWidth().padding(top = 8.dp)
+                            .background(Color.White, RoundedCornerShape(8.dp))
+                            .clickable(enabled = !busy) { useCardAvatar = !useCardAvatar }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = useCardAvatar, enabled = !busy,
+                                onCheckedChange = { useCardAvatar = it })
+                            Column(Modifier.weight(1f)) {
+                                Text("用卡面 PNG 作头像", fontSize = 13.sp, color = Wx.Text)
+                                Text("只保存在手机 App 里，不上传服务器；可随时更换。", fontSize = 10.5.sp, color = Wx.Sub)
+                            }
+                        }
                     }
                     Card(colors = CardDefaults.cardColors(containerColor = Color.White),
                         shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
                         Column(Modifier.padding(12.dp)) {
                             Text("将导入", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
-                            Text("角色性别：${gender.ifBlank { "未选择" }}",
+                            Text("她的性别：${gender.ifBlank { "未选择" }}",
                                 fontSize = 12.sp, color = Wx.Text, modifier = Modifier.padding(top = 6.dp))
-                            Text("开场白：$openingCount 条（first_mes + alternate_greetings）",
+                            Text("小剧场开场白：$openingCount 条",
                                 fontSize = 12.sp, color = Wx.Text, modifier = Modifier.padding(top = 6.dp))
-                            Text("示例对话：$exampleCount 条（mes_example 按 <START> 分段）",
+                            Text("示例对话：$exampleCount 条",
                                 fontSize = 12.sp, color = Wx.Text, modifier = Modifier.padding(top = 4.dp))
-                            Text("世界书：${bookInfo.entries} 条，其中停用 ${bookInfo.disabled} 条（来源：$bookSource）",
+                            Text("背景设定：${bookInfo.entries} 条，其中停用 ${bookInfo.disabled} 条（来源：$bookSource）",
                                 fontSize = 12.sp, color = Wx.Text, modifier = Modifier.padding(top = 4.dp))
-                            Text("角色卡设定：卡里放不下的描述续文、场景、历史后置指令、作者备注等会拆成 $cardSetCount 条绿灯条目（每条 ≤800 字，关键词为角色名，不常驻蓝灯）。",
+                            Text("角色卡的补充内容：卡里放不下的续写描述、场景会拆成 $cardSetCount 条“提到关键词才出现”的设定（每条最多 800 字，关键词是角色名，不会一直显示）。",
                                 fontSize = 12.sp, color = Wx.Text, lineHeight = 17.sp, modifier = Modifier.padding(top = 4.dp))
-                            Text("描述前 600 字作为身份，personality 作为说话风格，标签前 5 个作为初始性格；其余种子字段留空。",
+                            if (info.systemPrompt.isNotBlank() || info.depthPrompt.isNotBlank()) {
+                                Text(buildString {
+                                    if (info.systemPrompt.isNotBlank()) append("系统提示会作为常驻规则（受背景设定预算约束）。")
+                                    if (info.depthPrompt.isNotBlank()) append("深度提示按第 ${info.depthPromptDepth} 层、${info.depthPromptRole} 角色插入。")
+                                }, fontSize = 12.sp, color = Wx.Text, lineHeight = 17.sp, modifier = Modifier.padding(top = 4.dp))
+                            }
+                            Text("角色描述的前 600 字会作为身份，“性格”会作为人物描述；说话方式留空，由示例对话和模型自然表现。标签全部保存并展示，前 5 个短标签仍作为初始性格。作者备注只作资料展示，不进对话。",
                                 fontSize = 10.5.sp, color = Wx.Sub, lineHeight = 15.sp, modifier = Modifier.padding(top = 6.dp))
                         }
                     }
@@ -341,7 +427,8 @@ fun ImportTavernCardScreen(vm: AppViewModel, nav: NavHostController) {
             containerColor = Color.White,
             title = { Text("导入完成") },
             text = {
-                Text("角色「${res.name}」已创建。\n\n开场白 ${res.openings} 条 · 示例 ${res.examples} 条\n世界书 ${res.worldEntries} 条（停用 ${res.worldEntriesDisabled} 条）\n卡设定拆成 ${res.cardSetEntries} 条绿灯条目",
+                Text("角色「${res.name}」已创建。\n\n小剧场开场白 ${res.openings} 条 · 示例对话 ${res.examples} 条\n背景设定 ${res.worldEntries} 条（停用 ${res.worldEntriesDisabled} 条）\n角色卡补充内容 ${res.cardSetEntries} 条设定" +
+                    if (avatarWarning.isBlank()) "" else "\n\n$avatarWarning",
                     fontSize = 13.sp, color = Wx.Sub, lineHeight = 20.sp)
             },
             confirmButton = {

@@ -27,7 +27,7 @@ class OpeningPickerPolicyTest {
 
     @Test
     fun pickerIntroHasDistinctEmptyStateAndCountState() {
-        assertEquals("「林夏」还没有开场白，可以自己写一段，或让 AI 现编。", openingPickerIntro("林夏", 0))
-        assertEquals("「林夏」有 2 条开场白，选一条直接开场；也可以让 AI 现编。", openingPickerIntro("林夏", 2))
+        assertEquals("「林夏」还没有小剧场开场白，可以自己写一段，或让 AI 写一段。", openingPickerIntro("林夏", 0))
+        assertEquals("「林夏」有 2 段小剧场开场白，可以选一段直接开场，或让 AI 写一段。", openingPickerIntro("林夏", 2))
     }
 }

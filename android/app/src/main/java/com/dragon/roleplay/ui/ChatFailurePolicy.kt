@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 /** 聊天空消息终态的处理计划（纯数据，便于 JVM 单测）。 */
 internal data class ChatStreamErrorPlan(
     val displayMessage: String,
@@ -24,13 +26,13 @@ internal data class ChatStreamErrorPlan(
  */
 internal object ChatFailurePolicy {
     const val OUT_OF_CHARACTER_CODE = "out_of_character"
-    const val OUT_OF_CHARACTER_FALLBACK = "回复偏离角色，可长按重新生成"
+    const val OUT_OF_CHARACTER_FALLBACK = "这条回复不太像她会说的话，可以长按重新生成。"
     const val ADULT_CONTENT_BLOCKED_CODE = "adult_content_blocked"
     const val ADULT_CONTENT_DISABLED_CODE = "adult_content_disabled"
     const val RESPONSE_TRUNCATED_CODE = "response_truncated"
-    const val ADULT_CONTENT_BLOCKED_FALLBACK = "当前仅支持非深度内容，本次回复未采用，请调整话题后重试"
-    const val ADULT_CONTENT_DISABLED_FALLBACK = "当前仅支持非深度内容，深度内容已关闭，请调整消息后重试"
-    const val RESPONSE_TRUNCATED_FALLBACK = "回复达到长度上限，内容未写完，请重新生成或调大最大回复长度"
+    const val ADULT_CONTENT_BLOCKED_FALLBACK = "当前只能写普通内容，这次回复没有采用。请换个话题再试。"
+    const val ADULT_CONTENT_DISABLED_FALLBACK = "当前只能写普通内容，这次回复没有采用。请换个话题再试。"
+    const val RESPONSE_TRUNCATED_FALLBACK = "回复写到最大字数了，没写完。请重新生成，或到「设置 → 回复设置」把“单次回复最多多少字”调大。"
     private val VALIDATION_CODES = setOf(
         "validation_error",
         "generation_budget_invalid",
@@ -38,25 +40,27 @@ internal object ChatFailurePolicy {
         "prompt_budget_exceeded",
     )
 
-    /** 服务端中文原因优先；无 message 时才回落到 code。 */
+    /** 统一走用户可读错误映射；深度内容/出戏仍保留服务端中文原因优先的既有规则。 */
     fun errorMessage(code: String, message: String?): String {
-        val text = message?.trim().orEmpty()
-        if (text.isNotEmpty()) return text
         val cleanedCode = code.trim()
-        // 深度内容错误：服务端 message 缺省时给固定中文兜底，SSE 与 409 JSON（群聊/重新生成/动作失败）路径共用。
+        val text = message?.trim().orEmpty()
         return when (cleanedCode) {
-            ADULT_CONTENT_BLOCKED_CODE -> ADULT_CONTENT_BLOCKED_FALLBACK
-            ADULT_CONTENT_DISABLED_CODE -> ADULT_CONTENT_DISABLED_FALLBACK
-            RESPONSE_TRUNCATED_CODE -> RESPONSE_TRUNCATED_FALLBACK
-            "" -> "请求失败"
-            else -> "请求失败：$cleanedCode"
+            ADULT_CONTENT_BLOCKED_CODE, ADULT_CONTENT_DISABLED_CODE -> {
+                if (text.isEmpty() || text.contains("非深度内容") || text.contains("深度内容已关闭")) {
+                    ADULT_CONTENT_BLOCKED_FALLBACK
+                } else {
+                    text
+                }
+            }
+            OUT_OF_CHARACTER_CODE -> outOfCharacterMessage(message)
+            else -> userErrorText(cleanedCode, message)
         }
     }
 
     /** 出戏提示优先使用服务端返回的 message，缺省回落固定中文文案。 */
     fun outOfCharacterMessage(message: String?): String {
         val text = message?.trim().orEmpty()
-        return text.ifEmpty { OUT_OF_CHARACTER_FALLBACK }
+        return if (text.isEmpty() || text.contains("回复偏离角色")) OUT_OF_CHARACTER_FALLBACK else text
     }
 
     /**

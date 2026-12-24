@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -24,7 +26,7 @@ fun RelationshipUnlocksScreen(vm: AppViewModel, nav: NavHostController, cid: Str
     LaunchedEffect(cid) {
         when (val r = vm.api.growthUnlocks(cid)) {
             is ApiResult.Success -> info = Models.unlocks(r.body)
-            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
         }
         loaded = true
     }

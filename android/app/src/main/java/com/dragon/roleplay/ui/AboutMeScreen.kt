@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -31,18 +33,18 @@ fun AboutMeScreen(vm: AppViewModel, nav: NavHostController) {
     LaunchedEffect(Unit) {
         when (val r = vm.api.aboutMe()) {
             is ApiResult.Success -> fields.putAll(Models.aboutMe(r.body).fields)
-            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
         }
         loaded = true
     }
-    PageScaffold("关于我档案", vm, nav, right = {
+    PageScaffold("关于我", vm, nav, right = {
         TextButton(enabled = loaded && !saving, onClick = {
             saving = true
             scope.launch {
                 val payload = AboutFields.associate { (k, _) -> k to fields[k].orEmpty().trim() }
                 when (val r = vm.api.setAboutMe(payload)) {
-                    is ApiResult.Success -> vm.show("关于我档案已保存")
-                    is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                    is ApiResult.Success -> vm.show("关于我已保存")
+                    is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                 }
                 saving = false
             }
@@ -50,7 +52,7 @@ fun AboutMeScreen(vm: AppViewModel, nav: NavHostController) {
     }) { modifier ->
         Column(modifier.fillMaxSize().background(Wx.Bg).verticalScroll(rememberScrollState())
             .padding(horizontal = 14.dp)) {
-            Text("所有角色共享，会作为背景自然放进提示词；没有填写的部分不会被角色编造。",
+            Text("所有角色共用，会作为背景资料自然带给 AI；没有填写的部分不会被角色编造。",
                 fontSize = 11.sp, color = Wx.Sub, lineHeight = 17.sp,
                 modifier = Modifier.padding(top = 10.dp, bottom = 2.dp))
             AboutSection("基本资料")

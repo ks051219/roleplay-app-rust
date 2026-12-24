@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -40,18 +42,18 @@ fun GrowthGoalsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
             is ApiResult.Success -> {
                 items.clear(); items.addAll(Models.growthGoals(r.body)); loaded = true
             }
-            is ApiResult.Failure -> { loaded = true; vm.show("${r.code}: ${r.message}") }
+            is ApiResult.Failure -> { loaded = true; vm.show("${userErrorText(r.code, r.message)}") }
         }
     }
     LaunchedEffect(cid) { reload() }
 
-    PageScaffold("成长目标", vm, nav, right = {
+    PageScaffold("她的目标", vm, nav, right = {
         TextButton(onClick = { editing = null; showEditor = true }) {
             Text("＋ 新目标", color = Wx.Green, fontSize = 12.sp)
         }
     }) { modifier ->
         Column(modifier.fillMaxSize().background(Wx.Bg)) {
-            Text("给她的成长方向，仅作长期参考；不会替她自动完成，也不影响既有关系节奏。",
+            Text("给她定个成长方向，只作长期参考；不会自动完成，也不会影响你们现在的相处。",
                 fontSize = 11.sp, color = Wx.Sub,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
             LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp),
@@ -63,7 +65,7 @@ fun GrowthGoalsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                         onDelete = { deleting = goal })
                 }
                 if (items.isEmpty() && loaded) {
-                    item { Text("还没有成长目标，点右上角「＋ 新目标」记一条。",
+                    item { Text("还没有目标，点右上角「＋ 新目标」记一条。",
                         fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.padding(20.dp)) }
                 }
             }
@@ -80,7 +82,7 @@ fun GrowthGoalsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 }
                 when (r) {
                     is ApiResult.Success -> { showEditor = false; vm.show("目标已保存"); reload() }
-                    is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                    is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                 }
             }
         })
@@ -89,14 +91,14 @@ fun GrowthGoalsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
     val del = deleting
     if (del != null) {
         WxAlertDialog(onDismissRequest = { deleting = null }, title = { Text("删除这个目标？") },
-            text = { Text("「${del.title}」会从目标板移除；已经写进记忆或成长事件的内容不受影响。",
+            text = { Text("「${del.title}」会从目标列表移除；已经写进记忆或发生过的重要事的内容不受影响。",
                 fontSize = 13.sp, color = Wx.Sub, lineHeight = 20.sp) },
             confirmButton = { TextButton(onClick = {
                 deleting = null
                 scope.launch {
                     when (val r = vm.api.deleteGrowthGoal(cid, del.id)) {
                         is ApiResult.Success -> { vm.show("已删除"); reload() }
-                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                        is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                     }
                 }
             }) { Text("删除", color = Wx.Danger) } },
@@ -153,7 +155,7 @@ private fun GoalEditorDialog(
     var progress by remember(goal?.id) { mutableStateOf(goal?.progress ?: 0) }
     WxAlertDialog(onDismissRequest = onDismiss,
         containerColor = Color.White,
-        title = { Text(if (goal == null) "新成长目标" else "编辑成长目标") },
+        title = { Text(if (goal == null) "新的目标" else "编辑目标") },
         text = {
             Column {
                 WxTextField(value = title, onValueChange = { title = it.take(120) },

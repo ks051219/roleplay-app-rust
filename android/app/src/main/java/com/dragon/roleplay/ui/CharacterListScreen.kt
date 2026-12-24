@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import android.app.Activity
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
@@ -72,11 +74,16 @@ fun CharacterListScreen(vm: AppViewModel, nav: NavHostController) {
                     }
                 }
             }
-            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
         }
-        when (val r = vm.api.groups()) {
-            is ApiResult.Success -> groups = Models.groups(r.body)
-            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+        if (GroupFeature.enabled) {
+            when (val r = vm.api.groups()) {
+                is ApiResult.Success -> groups = Models.groups(r.body)
+                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+            }
+        } else {
+            // 关闭态不做群聊接口请求，也不展示旧数据；已有数据仍保留在后端。
+            groups = emptyList()
         }
     }
     LaunchedEffect(version) { reload() }
@@ -90,17 +97,19 @@ fun CharacterListScreen(vm: AppViewModel, nav: NavHostController) {
                     DropdownMenuItem(text = { Text("新角色") }, onClick = {
                         addMenu = false; nav.navigate(Routes.NEW_CHARACTER)
                     })
-                    DropdownMenuItem(text = { Text("导入酒馆角色卡") }, onClick = {
+                    DropdownMenuItem(text = { Text("导入角色卡（酒馆格式）") }, onClick = {
                         addMenu = false; nav.navigate(Routes.IMPORT_TAVERN_CARD)
                     })
-                    DropdownMenuItem(text = { Text("新群聊") }, onClick = {
-                        addMenu = false; nav.navigate(Routes.GROUP_NEW)
-                    })
+                    if (GroupFeature.enabled) {
+                        DropdownMenuItem(text = { Text("新群聊") }, onClick = {
+                            addMenu = false; nav.navigate(Routes.GROUP_NEW)
+                        })
+                    }
                 }
             }
         }
         LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
-            if (groups.isNotEmpty()) {
+            if (GroupFeature.enabled && groups.isNotEmpty()) {
                 item { Text("群聊", fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(start = 14.dp, top = 8.dp, bottom = 5.dp)) }
                 items(groups, key = { "g:${it.id}" }) { g ->
                     Row(
@@ -174,7 +183,13 @@ fun CharacterListScreen(vm: AppViewModel, nav: NavHostController) {
                 HorizontalDivider(color = Color(0xFFF0F0F0), thickness = 1.dp)
             }
             if (conversationCharacters.isEmpty() && groups.isEmpty()) {
-                item { Text("点 ＋ 新建角色或群聊", color = Wx.Sub, fontSize = 12.sp, modifier = Modifier.fillMaxWidth().padding(32.dp), textAlign = TextAlign.Center) }
+                item {
+                    Text(
+                        if (GroupFeature.enabled) "点 ＋ 新建角色或群聊" else "点 ＋ 新建角色或导入角色卡",
+                        color = Wx.Sub, fontSize = 12.sp,
+                        modifier = Modifier.fillMaxWidth().padding(32.dp), textAlign = TextAlign.Center,
+                    )
+                }
             }
         }
         Row(Modifier.fillMaxWidth().height(54.dp).background(Color(0xFFF7F7F7)), verticalAlignment = Alignment.CenterVertically) {
@@ -190,7 +205,7 @@ fun CharacterListScreen(vm: AppViewModel, nav: NavHostController) {
         WxAlertDialog(
             onDismissRequest = { if (!deletingBusy) deletingChat = null }, containerColor = Color.White,
             title = { Text("删除对话") },
-            text = { Text("只删除与「${target.name}」的聊天记录和聊天版本；\n角色、人格、世界书、记忆与成长数据都会保留。") },
+            text = { Text("只删除和「${target.name}」的聊天记录及回复修改记录；\n角色、性格、背景设定、记忆和成长记录都会保留。") },
             confirmButton = { TextButton(enabled = !deletingBusy, onClick = {
                 deletingBusy = true
                 scope.launch {
@@ -207,9 +222,9 @@ fun CharacterListScreen(vm: AppViewModel, nav: NavHostController) {
                             }
                             deletingChat = null
                             vm.invalidateCharacters()
-                            vm.show(if (cacheDeleted) "已删除与「${target.name}」的对话" else "服务端已清空，本地缓存清理失败")
+                            vm.show(if (cacheDeleted) "已删除与「${target.name}」的对话" else "已删除与「${target.name}」的对话，但手机上的临时记录还没清掉")
                         }
-                        is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                        is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                     }
                     deletingBusy = false
                 }
@@ -218,7 +233,7 @@ fun CharacterListScreen(vm: AppViewModel, nav: NavHostController) {
         )
     }
 
-    deletingGroup?.let { target ->
+    deletingGroup?.takeIf { GroupFeature.enabled }?.let { target ->
         WxAlertDialog(
             onDismissRequest = { if (!deletingBusy) deletingGroup = null }, containerColor = Color.White,
             title = { Text("删除群聊") },

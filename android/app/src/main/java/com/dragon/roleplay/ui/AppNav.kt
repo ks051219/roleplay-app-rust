@@ -48,6 +48,7 @@ object Routes {
     const val GROWTH = "growth/{cid}"
     const val GROWTH_GOALS = "growth-goals/{cid}"
     const val GROWTH_EVENTS = "growth-events/{cid}"
+    const val GROWTH_CHECKUP = "growth-checkup/{cid}"
     const val STATE_VARS = "state-vars/{cid}"
     const val LIFE = "life/{cid}"
     const val RELATIONS = "relations/{cid}"
@@ -95,6 +96,7 @@ object Routes {
     fun growth(cid: String) = "growth/$cid"
     fun growthGoals(cid: String) = "growth-goals/$cid"
     fun growthEvents(cid: String) = "growth-events/$cid"
+    fun growthCheckup(cid: String) = "growth-checkup/$cid"
     fun stateVars(cid: String) = "state-vars/$cid"
     fun life(cid: String) = "life/$cid"
     fun relations(cid: String) = "relations/$cid"
@@ -118,11 +120,23 @@ object Routes {
 
 @Composable
 fun AppNav(vm: AppViewModel) {
+    val localServerStarting = vm.localServerStarting.collectAsState().value
+    val uiScale by vm.uiScale.collectAsState()
+    val baseDensity = LocalDensity.current
+    if (localServerStarting) {
+        // 本机服务尚未就绪：只显示等待页，不挂载 NavHost/LoginScreen/CharacterListScreen，也不启动 API 请求副作用。
+        AppTheme {
+            CompositionLocalProvider(
+                LocalDensity provides Density(baseDensity.density * uiScale, baseDensity.fontScale)
+            ) {
+                LocalServerStartingScreen()
+            }
+        }
+        return
+    }
     val nav = rememberNavController()
     val token = vm.token.collectAsState().value
     val unlocked = vm.unlocked.collectAsState().value
-    val uiScale by vm.uiScale.collectAsState()
-    val baseDensity = LocalDensity.current
     val start = if (token.isNullOrBlank()) Routes.LOGIN else Routes.CHARACTERS
 
     LaunchedEffect(token, unlocked) {
@@ -198,8 +212,16 @@ fun AppNav(vm: AppViewModel) {
                 composable(Routes.ROLES) { RoleListScreen(vm, nav) }
                 composable(Routes.NEW_CHARACTER) { NewCharacterScreen(vm, nav) }
                 composable(Routes.IMPORT_TAVERN_CARD) { ImportTavernCardScreen(vm, nav) }
-                composable(Routes.GROUP_NEW) { NewGroupScreen(vm, nav) }
-                composable(Routes.GROUP_CHAT) { GroupChatScreen(vm, nav, it.arguments?.getString("gid").orEmpty()) }
+                composable(Routes.GROUP_NEW) {
+                    if (GroupFeature.enabled) NewGroupScreen(vm, nav) else FeatureUnavailableScreen(nav)
+                }
+                composable(Routes.GROUP_CHAT) {
+                    if (GroupFeature.enabled) {
+                        GroupChatScreen(vm, nav, it.arguments?.getString("gid").orEmpty())
+                    } else {
+                        FeatureUnavailableScreen(nav)
+                    }
+                }
                 composable(
                     route = Routes.CHAT,
                     arguments = listOf(
@@ -244,6 +266,7 @@ fun AppNav(vm: AppViewModel) {
                 composable(Routes.GROWTH) { GrowthScreen(vm, nav, it.arguments?.getString("cid").orEmpty()) }
                 composable(Routes.GROWTH_GOALS) { GrowthGoalsScreen(vm, nav, it.arguments?.getString("cid").orEmpty()) }
                 composable(Routes.GROWTH_EVENTS) { GrowthEventsScreen(vm, nav, it.arguments?.getString("cid").orEmpty()) }
+                composable(Routes.GROWTH_CHECKUP) { GrowthCheckupScreen(vm, nav, it.arguments?.getString("cid").orEmpty()) }
                 composable(Routes.STATE_VARS) { StateDefsScreen(vm, nav, it.arguments?.getString("cid").orEmpty()) }
                 composable(Routes.LIFE) { LifeScreen(vm, nav, it.arguments?.getString("cid").orEmpty()) }
                 composable(Routes.RELATIONS) { RelationsScreen(vm, nav, it.arguments?.getString("cid").orEmpty()) }
@@ -276,6 +299,43 @@ fun AppNav(vm: AppViewModel) {
                 composable(Routes.DATA_TOOLS) { ToolsScreen(vm, nav) }
             }
         }
+        }
+    }
+}
+
+@Composable
+private fun LocalServerStartingScreen() {
+    Box(
+        Modifier.fillMaxSize().background(Wx.Bg).padding(horizontal = 32.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            CircularProgressIndicator(color = Wx.Green)
+            Text(
+                "正在准备应用…", fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                color = Wx.Text, modifier = Modifier.padding(top = 16.dp),
+            )
+            Text(
+                "第一次打开要等几秒", fontSize = 12.sp, color = Wx.Sub,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun FeatureUnavailableScreen(nav: NavHostController) {
+    Box(
+        Modifier.fillMaxSize().background(Wx.Bg).padding(24.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("该功能暂时关闭", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
+            TextButton(
+                onClick = {
+                    if (!nav.popBackStack()) nav.navigate(Routes.CHARACTERS) { launchSingleTop = true }
+                },
+            ) { Text("返回", color = Wx.Green) }
         }
     }
 }

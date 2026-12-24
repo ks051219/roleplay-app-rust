@@ -10,6 +10,8 @@ data class Character(
     val id: String, val name: String, val unread: Int = 0, val lastProactiveId: String? = null,
     val hasChat: Boolean = false, val lastChatAt: String? = null, val gender: String = "",
     val age: Int? = null, val nsfwEnabled: Boolean = false, val nsfwLocked: Boolean = false,
+    val creator: String = "", val characterVersion: String = "",
+    val tags: List<String> = emptyList(), val creatorNotes: String = "",
 )
 data class UserPersona(val id: String, val name: String, val description: String)
 data class AppSettings(
@@ -116,6 +118,27 @@ data class GrowthState(
     val relationStageIndex: Int? = null,
     val guideStageIndex: Int? = null,
 )
+data class GrowthCheckupCheck(
+    val id: String = "", val label: String = "", val status: String = "watch",
+    val detail: String = "", val advice: String = "",
+)
+data class GrowthCheckupStats(
+    val doneTurns: Int = 0, val normalDoneTurns: Int = 0, val theaterDoneTurns: Int = 0,
+    val activeDays7d: Int = 0, val activeDays: Double = 0.0,
+    val stateDefs: Int = 0, val stateChanges7d: Int = 0,
+    val memories: Int = 0, val memories7d: Int = 0, val memoriesWithEvidence: Int = 0,
+    val personaVersions: Int = 0, val personaItems: Int = 0,
+    val personaSeedItems: Int = 0, val personaLearnedItems: Int = 0, val personaConfirmedItems: Int = 0,
+    val relationScore: Double = 0.0, val relationStage: String = "",
+    val storyDays: Double = 0.0,
+)
+data class GrowthCheckup(
+    val generatedAt: String = "", val characterId: String = "", val characterName: String = "",
+    val overall: String = "watch", val headline: String = "", val summary: String = "",
+    val checks: List<GrowthCheckupCheck> = emptyList(),
+    val stats: GrowthCheckupStats = GrowthCheckupStats(),
+    val nextSteps: List<String> = emptyList(),
+)
 data class ConflictEvent(
     val id: String, val title: String, val detail: String = "", val status: String = "open",
     val resolution: String = "", val createdAt: String = "",
@@ -173,7 +196,7 @@ data class CharacterState(
     val currentStatus: String = "", val lifeLine: String = "", val updatedAt: String? = null,
     val emotion: String = "", val lifeStatus: String = "", val statusSource: String = "manual",
     val location: String = "", val activity: String = "", val energy: Int = 60,
-    val availability: String = "free",
+    val availability: String = "free", val manualStatus: String = "",
 )
 
 data class StorySave(
@@ -287,7 +310,9 @@ data class TavernCardInfo(
     val scenario: String = "", val firstMes: String = "", val alternateGreetings: List<String> = emptyList(),
     val mesExample: String = "", val tags: List<String> = emptyList(),
     val postHistoryInstructions: String = "", val systemPrompt: String = "",
-    val creatorNotes: String = "", val characterBook: JSONObject? = null,
+    val creatorNotes: String = "", val creator: String = "", val characterVersion: String = "",
+    val depthPrompt: String = "", val depthPromptDepth: Int = 4, val depthPromptRole: String = "system",
+    val characterBook: JSONObject? = null,
 )
 data class TavernWorldbookInfo(val entries: Int = 0, val disabled: Int = 0)
 data class TavernImportResult(
@@ -388,7 +413,9 @@ object Models {
         val age = if (o.has("age") && !o.isNull("age")) o.optInt("age") else null
         Character(o.optString("id"), o.optString("name"), gender = o.stringOrEmpty("gender"),
             age = age, nsfwEnabled = o.optBoolean("nsfw_enabled", false),
-            nsfwLocked = o.optBoolean("nsfw_locked", age == null || age < 18))
+            nsfwLocked = o.optBoolean("nsfw_locked", age == null || age < 18),
+            creator = o.stringOrEmpty("creator"), characterVersion = o.stringOrEmpty("character_version"),
+            tags = o.strings("tags"), creatorNotes = o.stringOrEmpty("creator_notes"))
     } catch (e: Exception) { null }
 
     fun messages(body: String): List<Message> = try {
@@ -664,6 +691,16 @@ object Models {
         )
     } catch (e: Exception) { GrowthState() }
 
+    /** 成长体检：缺字段/空数组/非法 JSON 安全兜底，未知 status 归一为 watch。 */
+    fun growthCheckup(body: String): GrowthCheckup {
+        return try {
+            val parsed = GrowthCheckupJson.parse(body) as? Map<*, *>
+            if (parsed == null) GrowthCheckup() else parseGrowthCheckup(parsed)
+        } catch (e: Exception) {
+            GrowthCheckup()
+        }
+    }
+
     fun conflicts(body: String): List<ConflictEvent> = try {
         val arr = JSONObject(body).optJSONArray("items") ?: JSONArray()
         (0 until arr.length()).mapNotNull { i ->
@@ -807,7 +844,8 @@ object Models {
         CharacterState(o.optString("current_status"), o.optString("life_line"),
             o.nullableString("updated_at"), o.optString("emotion"), o.optString("life_status"),
             o.optString("status_source", "manual"), o.optString("location"), o.optString("activity"),
-            o.optInt("energy", 60), o.optString("availability", "free"))
+            o.optInt("energy", 60), o.optString("availability", "free"),
+            o.stringOrEmpty("manual_status"))
     } catch (e: Exception) { CharacterState() }
 
     fun growthGoals(body: String): List<GrowthGoal> = try {
@@ -1025,6 +1063,7 @@ object Models {
                 if (arr.isNull(i)) null else arr.optString(i, "").trim().takeIf { it.isNotEmpty() }
             }
         } ?: emptyList()
+        val depthObj = data.optJSONObject("extensions")?.optJSONObject("depth_prompt")
         return TavernCardInfo(
             name = rawString(data, "name"),
             description = rawString(data, "description"),
@@ -1037,6 +1076,11 @@ object Models {
             postHistoryInstructions = rawString(data, "post_history_instructions"),
             systemPrompt = rawString(data, "system_prompt"),
             creatorNotes = rawString(data, "creator_notes"),
+            creator = rawString(data, "creator"),
+            characterVersion = rawString(data, "character_version"),
+            depthPrompt = if (depthObj == null) "" else rawString(depthObj, "prompt"),
+            depthPromptDepth = depthObj?.optInt("depth", 4) ?: 4,
+            depthPromptRole = TavernImportPolicy.normalizeDepthRole(if (depthObj == null) "" else rawString(depthObj, "role")),
             characterBook = bookObject(data.opt("character_book")),
         )
     }
@@ -1070,7 +1114,8 @@ object Models {
     fun tavernCardSetCount(card: JSONObject): Int {
         val info = tavernCardInfo(card)
         val rest = info.description.dropChars(600)
-        val sections = listOf(rest, info.scenario, info.postHistoryInstructions, info.systemPrompt, info.creatorNotes)
+        // 仅“人物描述续写 + 场景”仍拆成关键词绿灯条目；作者备注只展示，系统提示常驻，深度提示单独深度插入。
+        val sections = listOf(rest, info.scenario)
             .filter { it.trim().isNotEmpty() }
         return sections.sumOf { splitCardSetChunks(it, 800).size }
     }

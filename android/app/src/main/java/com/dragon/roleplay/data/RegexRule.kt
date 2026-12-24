@@ -120,6 +120,31 @@ internal object RegexResultCache {
     }
 }
 
+/** 本机正则规则加载状态：只有 LOADED 才允许把内存列表写回存储，避免加载完成前用空列表覆盖旧规则。 */
+enum class RegexRulesLoadState { IDLE, LOADING, LOADED, FAILED }
+
+/** 只有加载成功后才可编辑/保存规则；未加载、加载中、加载失败一律禁止。 */
+fun canEditRegexRules(state: RegexRulesLoadState): Boolean = state == RegexRulesLoadState.LOADED
+
+/** 未加载完成时的保存拦截提示；已加载返回 null。 */
+fun regexRulesSaveBlockedMessage(state: RegexRulesLoadState): String? = when (state) {
+    RegexRulesLoadState.LOADED -> null
+    RegexRulesLoadState.LOADING -> "规则还在加载，请稍后再试"
+    RegexRulesLoadState.FAILED -> "规则加载失败，请先重试加载"
+    RegexRulesLoadState.IDLE -> "规则尚未加载，请稍后再试"
+}
+
+/**
+ * 合并显示层规则：全局规则固定在前、当前角色规则在后，两个列表本身不被修改。
+ * 角色规则只会与本角色的规则列表合并，不读取其它角色的规则。
+ */
+fun mergeRegexRules(globalRules: List<RegexRule>, characterRules: List<RegexRule>): List<RegexRule> =
+    when {
+        globalRules.isEmpty() -> characterRules.toList()
+        characterRules.isEmpty() -> globalRules.toList()
+        else -> globalRules + characterRules
+    }
+
 /** 按顺序套用启用的规则；非法正则在保存时已拦截，这里再兜底一次。 */
 fun applyRegexRules(text: String, role: String, rules: List<RegexRule>): String {
     if (rules.isEmpty()) return text

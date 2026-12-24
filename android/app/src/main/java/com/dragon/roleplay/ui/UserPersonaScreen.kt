@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.*
@@ -37,13 +39,13 @@ fun UserPersonaScreen(vm: AppViewModel, nav: NavHostController) {
             is ApiResult.Success -> {
                 items.clear(); items.addAll(Models.userPersonas(r.body)); loaded = true
             }
-            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
         }
     }
 
     LaunchedEffect(Unit) { reload() }
 
-    PageScaffold("用户身份", vm, nav, right = {
+    PageScaffold("我的身份", vm, nav, right = {
         TextButton(onClick = {
             editIndex = -1; editName = ""; editDesc = ""; showEditor = true
         }) { Text("＋ 新建", color = Wx.Green) }
@@ -52,7 +54,7 @@ fun UserPersonaScreen(vm: AppViewModel, nav: NavHostController) {
             Text("全局身份列表；每个角色在聊天页输入框左侧按钮里单独切换，只影响之后的对话。",
                 fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(bottom = 8.dp))
             if (loaded && items.isEmpty()) {
-                Text("还没有用户身份，点右上角「＋ 新建」", fontSize = 13.sp, color = Wx.Sub,
+                Text("还没有我的身份，点右上角「＋ 新建」", fontSize = 13.sp, color = Wx.Sub,
                     modifier = Modifier.padding(top = 24.dp))
             } else {
                 LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -73,7 +75,7 @@ fun UserPersonaScreen(vm: AppViewModel, nav: NavHostController) {
                                         scope.launch {
                                             when (val r = vm.api.deleteUserPersona(p.id)) {
                                                 is ApiResult.Success -> reload()
-                                                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                                             }
                                         }
                                     }) { Text("删除", fontSize = 11.sp, color = Wx.Danger) }
@@ -90,7 +92,7 @@ fun UserPersonaScreen(vm: AppViewModel, nav: NavHostController) {
         WxAlertDialog(
             onDismissRequest = { if (!saving) showEditor = false },
             containerColor = Color.White,
-            title = { Text(if (editIndex >= 0) "编辑用户身份" else "新建用户身份") },
+            title = { Text(if (editIndex >= 0) "编辑我的身份" else "新建我的身份") },
             text = {
                 Column {
                     WxTextField(
@@ -117,7 +119,7 @@ fun UserPersonaScreen(vm: AppViewModel, nav: NavHostController) {
                         }
                         when (r) {
                             is ApiResult.Success -> { showEditor = false; reload() }
-                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                         }
                         saving = false
                     }

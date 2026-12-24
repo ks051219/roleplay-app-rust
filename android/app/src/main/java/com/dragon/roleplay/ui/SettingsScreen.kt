@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
@@ -71,7 +73,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
     val scope = rememberCoroutineScope()
     val currentCid by vm.characterId.collectAsState()
     var identityName by remember { mutableStateOf("我的身份") }
-    var identityDesc by remember { mutableStateOf("点击管理用户身份") }
+    var identityDesc by remember { mutableStateOf("点击管理我的身份") }
     var adultOpen by remember { mutableStateOf(false) }
     var aboutOpen by remember { mutableStateOf(false) }
     var adultUnlockConfirmOpen by remember { mutableStateOf(false) }
@@ -101,7 +103,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
     val ctx = LocalContext.current
     var ignoringBattery by remember { mutableStateOf(BackgroundRunSettings.isIgnoringBatteryOptimizations(ctx)) }
     val notifPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
-        if (!ok) vm.show("未开启通知权限；主动消息仍可在应用内查看")
+        if (!ok) vm.show("通知还没打开；她主动发来的消息仍可在应用内查看")
     }
 
     suspend fun reload() {
@@ -120,7 +122,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                 if (AdultModePolicy.shouldDisableGlobal(adultUnlocked, st.nsfwGlobalEnabled)) {
                     when (val p = vm.api.patchSettings(nsfwGlobalEnabled = false)) {
                         is ApiResult.Success -> globalNsfw = false
-                        is ApiResult.Failure -> vm.show("关闭全局深度内容开关失败：${p.code}: ${p.message}")
+                        is ApiResult.Failure -> vm.show("关闭全局深度内容开关失败：${userErrorText(p.code, p.message)}")
                     }
                 }
             }
@@ -129,7 +131,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
         if (vm.characters.isEmpty()) {
             when (val r = vm.api.characters()) {
                 is ApiResult.Success -> { vm.characters.clear(); vm.characters.addAll(Models.characters(r.body)) }
-                is ApiResult.Failure -> { vm.show("${r.code}: ${r.message}"); return }
+                is ApiResult.Failure -> { vm.show("${userErrorText(r.code, r.message)}"); return }
             }
         }
         chars.clear(); chars.addAll(vm.characters)
@@ -146,7 +148,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
         } else null
         val shown = activePersona ?: personaList.firstOrNull()
         identityName = shown?.name?.takeIf { it.isNotBlank() } ?: "我的身份"
-        identityDesc = if (shown != null) "我的身份 · 点击进入" else "点击管理用户身份"
+        identityDesc = if (shown != null) "我的身份 · 点击进入" else "点击管理我的身份"
     }
     LaunchedEffect(currentCid, adultUnlocked) { reload() }
 
@@ -176,46 +178,46 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
 
             SectionText("服务")
             Column(Modifier.fillMaxWidth().background(Color.White, RoundedCornerShape(14.dp))) {
-                SetLinkRow("AI 服务设置", "主通道 / 抽取 / 模型") { nav.navigate(Routes.PROVIDERS) }
+                SetLinkRow("AI 服务设置", "聊天用的 AI / 后台整理用的 AI / 模型") { nav.navigate(Routes.PROVIDERS) }
                 SetLinkRow("数据与工具", "导出 / 备份恢复 / 全局搜索") { nav.navigate(Routes.DATA_TOOLS) }
-                SetLinkRow("关于我档案", "所有角色共享") { nav.navigate(Routes.ABOUT_ME) }
+                SetLinkRow("关于我", "所有角色共用") { nav.navigate(Routes.ABOUT_ME) }
                 HorizontalDivider(color = Color(0xFFF2F2F2))
 
                 Row(
                     Modifier.fillMaxWidth().clickable { genOpen = !genOpen }.padding(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("回复生成", fontSize = 13.5.sp, color = Wx.Text, fontWeight = FontWeight.SemiBold)
+                    Text("回复设置", fontSize = 13.5.sp, color = Wx.Text, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.weight(1f))
-                    Text("采样与上下文", fontSize = 10.5.sp, color = Wx.Sub)
+                    Text("怎么回答、能带多少", fontSize = 10.5.sp, color = Wx.Sub)
                     Text("›", fontSize = 18.sp, color = Wx.Sub, modifier = Modifier.padding(start = 4.dp))
                 }
                 if (genOpen) {
                     HorizontalDivider(color = Color(0xFFF2F2F2))
                     Column(Modifier.padding(horizontal = 12.dp)) {
-                        Text("只存在这台手机上，下一次聊天生效；没动过的项跟随服务端默认。",
+                        Text("这些设置只保存在这台手机上，下一次聊天生效；没改过的项目使用默认设置。",
                             fontSize = 10.5.sp, color = Wx.Sub, lineHeight = 15.sp,
                             modifier = Modifier.padding(top = 8.dp))
-                        GenFloatRow("温度", gen.temperature, 0.8f, GenerationFieldPolicy.TEMPERATURE_RANGE) {
+                        GenFloatRow("回答的随机程度（温度）", gen.temperature, 0.8f, GenerationFieldPolicy.TEMPERATURE_RANGE) {
                             vm.setGeneration(gen.copy(temperature = it))
                         }
-                        GenFloatRow("Top P", gen.topP, 1f, GenerationFieldPolicy.TOP_P_RANGE) {
+                        GenFloatRow("用词范围（Top P）", gen.topP, 1f, GenerationFieldPolicy.TOP_P_RANGE) {
                             vm.setGeneration(gen.copy(topP = it))
                         }
-                        GenFloatRow("频率惩罚", gen.frequencyPenalty, 0f, GenerationFieldPolicy.PENALTY_RANGE) {
+                        GenFloatRow("重复用词控制（频率惩罚）", gen.frequencyPenalty, 0f, GenerationFieldPolicy.PENALTY_RANGE) {
                             vm.setGeneration(gen.copy(frequencyPenalty = it))
                         }
-                        GenFloatRow("存在惩罚", gen.presencePenalty, 0f, GenerationFieldPolicy.PENALTY_RANGE) {
+                        GenFloatRow("重复话题控制（存在惩罚）", gen.presencePenalty, 0f, GenerationFieldPolicy.PENALTY_RANGE) {
                             vm.setGeneration(gen.copy(presencePenalty = it))
                         }
                         GenIntRow(
-                            "最大回复长度",
+                            "单次回复最多多少字",
                             GenerationBudget.clampMaxTokens(gen.maxTokens, gen.promptBudgetTokens),
                             800,
                             GenerationFieldPolicy.intRangeFor("max_tokens", gen.promptBudgetTokens),
                         ) { vm.setGeneration(gen.copy(maxTokens = it)) }
                         GenIntRow(
-                            "上下文预算",
+                            "一次能带多少内容",
                             gen.promptBudgetTokens,
                             GenerationBudget.DEFAULT_PROMPT_BUDGET_UI,
                             GenerationFieldPolicy.intRangeFor("prompt_budget_tokens", gen.promptBudgetTokens),
@@ -224,7 +226,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                             if (v != null) vm.setGeneration(GenerationFieldPolicy.applyPromptBudgetUpdate(gen, v))
                             else vm.setGeneration(gen.copy(promptBudgetTokens = null, maxTokens = GenerationBudget.clampMaxTokens(gen.maxTokens, null)))
                         }
-                        GenIntRow("历史消息条数", gen.promptHistoryMax, 20, GenerationFieldPolicy.HISTORY_RANGE) {
+                        GenIntRow("会参考最近多少条消息", gen.promptHistoryMax, 20, GenerationFieldPolicy.HISTORY_RANGE) {
                             vm.setGeneration(gen.copy(promptHistoryMax = it))
                         }
                         Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.End) {
@@ -246,20 +248,20 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                     }.padding(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("角色快捷回复", fontSize = 13.5.sp, color = Wx.Text, fontWeight = FontWeight.SemiBold)
+                    Text("快捷回复", fontSize = 13.5.sp, color = Wx.Text, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.weight(1f))
                     Text("按角色管理", fontSize = 10.5.sp, color = Wx.Sub)
                     Text("›", fontSize = 18.sp, color = Wx.Sub, modifier = Modifier.padding(start = 4.dp))
                 }
                 HorizontalDivider(color = Color(0xFFF2F2F2))
-                SetLinkRow("正则规则") { nav.navigate(Routes.REGEX_RULES) }
+                SetLinkRow("文字替换规则（正则）") { nav.navigate(Routes.REGEX_RULES) }
             }
 
             SectionText("外观")
             Column(Modifier.fillMaxWidth().background(Color.White, RoundedCornerShape(14.dp))) {
                 Row(Modifier.fillMaxWidth().clickable { appearOpen = !appearOpen }.padding(12.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Text("界面缩放",
+                    Text("文字和界面大小",
                         fontSize = 13.5.sp, color = Wx.Text, modifier = Modifier.weight(1f))
                     Text("›", fontSize = 18.sp, color = Wx.Sub, modifier = Modifier.padding(start = 4.dp))
                 }
@@ -283,11 +285,11 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                                 Text("恢复默认 100%", fontSize = 12.sp, color = Wx.Sub)
                             }
                         }
-                        Text("以当前默认大小作为 100%；滑杆范围约为 70%–130%。",
+                        Text("以现在的默认大小为 100%，可以调到约 70%–130%。",
                             fontSize = 10.5.sp, color = Wx.Sub, modifier = Modifier.padding(bottom = 4.dp))
                         HorizontalDivider(color = Color(0xFFF2F2F2), modifier = Modifier.padding(vertical = 6.dp))
                         Text("主题色", fontSize = 13.5.sp, color = Wx.Text)
-                        Text("默认绿色，可点预设或自定义颜色；立即应用并保存在本机。",
+                        Text("默认绿色，可以点预设或自己选颜色；马上生效并保存在手机上。",
                             fontSize = 10.5.sp, color = Wx.Sub, modifier = Modifier.padding(top = 2.dp, bottom = 6.dp))
                         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             listOf("绿" to 0xFF07C160.toInt(), "蓝" to 0xFF3B82F6.toInt(), "紫" to 0xFF8B5CF6.toInt(),
@@ -309,7 +311,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                         if (themeCustomOpen) {
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                 WxTextField(value = themeHexDraft, onValueChange = { themeHexDraft = it.take(7) },
-                                    placeholder = { Text("#RRGGBB", fontSize = 11.sp) }, singleLine = true,
+                                    placeholder = { Text("如 #3A8F6B", fontSize = 11.sp) }, singleLine = true,
                                     modifier = Modifier.weight(1f))
                                 TextButton(onClick = {
                                     val raw = themeHexDraft.trim().removePrefix("#")
@@ -319,7 +321,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                                     if (rgb != null) {
                                         val hex = (0xFF000000.toInt()) or rgb.toInt()
                                         ThemeManager.save(ctx, hex); themeColor = hex; themeCustomOpen = false
-                                    } else vm.show("颜色格式填 #RRGGBB")
+                                    } else vm.show("请填类似 #3A8F6B 的颜色代码")
                                 }) { Text("应用", fontSize = 12.sp, color = Wx.Green) }
                             }
                         }
@@ -332,14 +334,14 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                 Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("指纹锁", fontSize = 13.5.sp, color = Wx.Text)
-                        Text("只在冷启动时验证一次；设备需已录入指纹", fontSize = 10.5.sp, color = Wx.Sub)
+                        Text("每次重新打开应用时验证一次；手机需要先录好指纹", fontSize = 10.5.sp, color = Wx.Sub)
                     }
                     Switch(checked = fpEnabled, onCheckedChange = { want ->
                         if (!want) vm.setFingerprintEnabled(false)
-                        else if (!biometricAvailable(ctx)) vm.show("设备未录入指纹或指纹不可用")
+                        else if (!biometricAvailable(ctx)) vm.show("手机还没录指纹，或指纹用不了")
                         else {
                             val activity = ctx as? FragmentActivity
-                            if (activity == null) vm.show("当前界面不支持指纹验证")
+                            if (activity == null) vm.show("当前页面不能验证指纹")
                             else promptBiometric(activity, "开启指纹锁", "验证指纹后开启",
                                 onSuccess = { vm.setFingerprintEnabled(true); vm.show("指纹锁已开启") },
                                 onFailed = { msg -> vm.show(msg) })
@@ -349,17 +351,17 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                 HorizontalDivider(color = Color(0xFFF2F2F2))
                 Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("后台运行设置", fontSize = 13.5.sp, color = Wx.Text)
-                        Text(if (ignoringBattery) "已允许忽略电池优化；系统清理策略仍可能停止应用"
-                            else "未允许忽略电池优化；请按系统提示允许后台运行",
+                        Text("后台保持运行", fontSize = 13.5.sp, color = Wx.Text)
+                        Text(if (ignoringBattery) "已允许后台保持运行；系统清理时仍可能关闭应用"
+                            else "还没允许后台保持运行，请按系统提示打开",
                             fontSize = 10.5.sp, color = Wx.Sub, lineHeight = 15.sp)
                         Row {
                             TextButton(onClick = {
-                                RoleplayLog.log(ctx, "KEEPALIVE", "用户打开忽略电池优化设置")
+                                RoleplayLog.log(ctx, "KEEPALIVE", "用户打开后台保持运行设置")
                                 vm.show(BackgroundRunSettings.requestIgnoreBatteryOptimization(ctx))
-                            }, contentPadding = PaddingValues(0.dp)) { Text("忽略电池优化", fontSize = 11.sp, color = Wx.Green) }
+                            }, contentPadding = PaddingValues(0.dp)) { Text("允许后台保持运行（忽略电池优化）", fontSize = 11.sp, color = Wx.Green) }
                             TextButton(onClick = { vm.show(BackgroundRunSettings.openAppDetails(ctx)) },
-                                contentPadding = PaddingValues(0.dp)) { Text("应用设置/自启动", fontSize = 11.sp, color = Wx.Green) }
+                                contentPadding = PaddingValues(0.dp)) { Text("系统设置里的自启动", fontSize = 11.sp, color = Wx.Green) }
                             TextButton(onClick = { ignoringBattery = BackgroundRunSettings.isIgnoringBatteryOptimizations(ctx) },
                                 contentPadding = PaddingValues(0.dp)) { Text("刷新", fontSize = 11.sp, color = Wx.Sub) }
                         }
@@ -368,18 +370,18 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                 HorizontalDivider(color = Color(0xFFF2F2F2))
                 Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("主动消息通知", fontSize = 13.5.sp, color = Wx.Text)
-                        Text("开启通知权限后，后台每 15 分钟检查一次未读主动消息。", fontSize = 10.5.sp, color = Wx.Sub)
+                        Text("她主动发来的消息通知", fontSize = 13.5.sp, color = Wx.Text)
+                        Text("打开通知后，后台每 15 分钟查看一次有没有她发来的新消息。", fontSize = 10.5.sp, color = Wx.Sub)
                     }
                     TextButton(onClick = {
                         if (Build.VERSION.SDK_INT >= 33 &&
                             ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                             notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        } else vm.show("通知权限已可用")
-                    }) { Text("开启通知", fontSize = 12.sp, color = Wx.Green) }
+                        } else vm.show("通知已可用")
+                    }) { Text("打开通知", fontSize = 12.sp, color = Wx.Green) }
                 }
                 HorizontalDivider(color = Color(0xFFF2F2F2))
-                SetLinkRow("诊断日志") { nav.navigate(Routes.LOGS) }
+                SetLinkRow("诊断日志（给技术人员看）") { nav.navigate(Routes.LOGS) }
             }
 
             SectionText("账号")
@@ -403,8 +405,8 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                     HorizontalDivider(color = Color(0xFFF2F2F2))
                     Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text("深度内容 · 全局", fontSize = 13.5.sp, color = Wx.Text)
-                            Text("关闭后所有角色都只写非深度内容；开关保存在服务器。",
+                            Text("深度内容（全局）", fontSize = 13.5.sp, color = Wx.Text)
+                            Text("关闭后，所有角色都只写普通内容；这个开关保存在服务器上。",
                                 fontSize = 10.5.sp, color = Wx.Sub, lineHeight = 15.sp)
                         }
                         Switch(checked = globalNsfw, onCheckedChange = { v ->
@@ -420,26 +422,26 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                                             vm.show(AdultModePolicy.GLOBAL_DISABLED_HIDDEN_MESSAGE)
                                         }
                                     }
-                                    is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                    is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                                 }
                             }
                         })
                     }
                     HorizontalDivider(color = Color(0xFFF2F2F2))
                     Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                        Text("第二轴称呼", fontSize = 13.5.sp, color = Wx.Text)
-                        Text("只影响界面显示；默认“默契”，也可显示“驯服/臣服”。底层阶段与功能不变。",
+                        Text("另一条成长阶段的显示名", fontSize = 13.5.sp, color = Wx.Text)
+                        Text("只影响界面上显示的文字，不影响实际内容和进度。",
                             fontSize = 10.5.sp, color = Wx.Sub, modifier = Modifier.padding(top = 2.dp, bottom = 6.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf("默契", "驯服", "臣服").forEach { label ->
-                                ModeChip(label, adultTrainingLabel == label) {
+                            listOf("默契").forEach { label ->
+                                ModeChip(label, true) {
                                     scope.launch {
                                         when (val r = vm.api.patchSettings(adultTrainingLabel = label)) {
                                             is ApiResult.Success -> {
                                                 adultTrainingLabel = label
                                                 vm.refreshStageLabel()
                                             }
-                                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                                         }
                                     }
                                 }
@@ -449,7 +451,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                     HorizontalDivider(color = Color(0xFFF2F2F2))
                     Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                         Text("表达强度", fontSize = 13.5.sp, color = Wx.Text)
-                        Text("关闭=不追加 App 表达强度指令，也不注入角色卡后置指令（PHI）；标准/强=只在深度内容开启的小剧场按档位追加叙事指令和角色卡后置指令；普通聊天不追加任何 App 深度内容/非深度内容指令。",
+                        Text("关闭＝不额外加设定，也不加入角色卡补充指令（PHI）；标准 / 强＝只在小剧场里按档位加设定；普通聊天不加这些设定。",
                             fontSize = 10.5.sp, color = Wx.Sub, modifier = Modifier.padding(top = 2.dp, bottom = 6.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf("off" to "关闭", "standard" to "标准", "strong" to "强").forEach { (mode, label) ->
@@ -457,7 +459,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                                     scope.launch {
                                         when (val r = vm.api.patchSettings(nsfwJailbreakMode = mode)) {
                                             is ApiResult.Success -> jailbreakMode = mode
-                                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                                         }
                                     }
                                 }
@@ -465,34 +467,34 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                         }
                     }
                     HorizontalDivider(color = Color(0xFFF2F2F2))
-                    LevelRow("描写程度", listOf("subtle" to "含蓄", "standard" to "标准", "card" to "随角色卡"),
+                    LevelRow("描写程度", listOf("subtle" to "含蓄", "standard" to "标准", "card" to "按角色卡"),
                         sexDescription, onPick = { v ->
                             scope.launch {
                                 when (val r = vm.api.patchSettings(sexDescription = v)) {
                                     is ApiResult.Success -> sexDescription = v
-                                    is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                    is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                                 }
                             }
                         })
                     HorizontalDivider(color = Color(0xFFF2F2F2))
-                    LevelRow("场景用语", listOf("off" to "关闭", "light" to "轻度", "card" to "随角色卡"),
+                    LevelRow("场景用语", listOf("off" to "关闭", "light" to "轻度", "card" to "按角色卡"),
                         objectificationLevel, onPick = { v ->
                             scope.launch {
                                 when (val r = vm.api.patchSettings(objectificationLevel = v)) {
                                     is ApiResult.Success -> objectificationLevel = v
-                                    is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                    is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                                 }
                             }
                         }, extraLabel = "场景用语词库", onExtra = {
                             lexiconOpen = true; lexiconDraft = objectificationWords
                         })
                     HorizontalDivider(color = Color(0xFFF2F2F2))
-                    SetLinkRow("深度角色管理", "管理每个角色的深度内容开关与角色卡后置指令（PHI）") {
+                    SetLinkRow("按角色管理", "管理每个角色的深度内容开关和角色卡补充指令（PHI）") {
                         nav.navigate(Routes.ADULT_CHARACTERS)
                     }
                     HorizontalDivider(color = Color(0xFFF2F2F2))
                     Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                        Text("关闭全局深度内容开关并隐藏这台手机上的深度内容设置；不会删除角色、聊天记录或逐角色开关。",
+                        Text("关闭全局深度内容开关并隐藏这台手机上的深度内容设置；不会删除角色、聊天、记忆或逐角色开关。",
                             fontSize = 10.5.sp, color = Wx.Sub, lineHeight = 15.sp)
                         TextButton(
                             enabled = !hidingAdult,
@@ -507,7 +509,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                                             adultOpen = false
                                             vm.show("已隐藏深度内容设置")
                                         }
-                                        is ApiResult.Failure -> vm.show("关闭全局深度内容开关失败：${r.code}: ${r.message}")
+                                        is ApiResult.Failure -> vm.show("关闭全局深度内容开关失败：${userErrorText(r.code, r.message)}")
                                     }
                                     hidingAdult = false
                                 }
@@ -518,7 +520,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                 }
             }
             }
-            Text("密钥保存在服务器（应用内填写的优先于环境变量），不会回显到手机。",
+            Text("API Key 保存在服务器上（应用里填的优先于服务器原来的配置），手机上不会显示。",
                 fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.padding(top = 12.dp, start = 2.dp))
             Spacer(Modifier.height(12.dp))
             Column(Modifier.fillMaxWidth().background(Color.White, RoundedCornerShape(14.dp))) {
@@ -534,7 +536,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
     if (quickPickOpen) {
         WxAlertDialog(
             onDismissRequest = { quickPickOpen = false },
-            title = { Text("角色快捷回复") },
+            title = { Text("快捷回复") },
             text = {
                 Column {
                     chars.forEach { c ->
@@ -560,7 +562,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
             title = { Text("场景用语词库") },
             text = {
                 Column {
-                    Text("用分号分隔，例如：词一；词二；词三。可混用分号和换行，最多 400 字；只在场景用语为轻度且处于深度内容场景时生效。",
+                    Text("用分号隔开，例如“词一；词二；词三”，也可以换行，最多 400 字；只在小剧场且用词尺度为轻度时使用。",
                         fontSize = 11.sp, color = Wx.Sub)
                     Spacer(Modifier.height(6.dp))
                     // 不在客户端硬切 400 字：由服务器统一整理并按完整词截断。
@@ -586,7 +588,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                                 lexiconDraft = shown
                                 lexiconOpen = false; vm.show("已保存")
                             }
-                            is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                            is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                         }
                     }
                 }) { Text("保存", color = Wx.Green) }
@@ -601,7 +603,7 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                                     objectificationWords = ""
                                     lexiconDraft = ""; lexiconOpen = false; vm.show("已清空")
                                 }
-                                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                             }
                         }
                     }) { Text("清空", color = Wx.Danger) }
@@ -621,15 +623,15 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
             title = { Text("修改密码") },
             text = {
                 Column {
-                    WxTextField(current, { current = it }, label = { Text("原密码") }, singleLine = true,
+                    WxTextField(current, { current = it }, label = { Text("当前密码") }, singleLine = true,
                         visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
                     Spacer(Modifier.height(6.dp))
                     WxTextField(newPwd, { newPwd = it }, label = { Text("新密码（至少 8 位）") }, singleLine = true,
                         visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
                     Spacer(Modifier.height(6.dp))
-                    WxTextField(confirm, { confirm = it }, label = { Text("确认新密码") }, singleLine = true,
+                    WxTextField(confirm, { confirm = it }, label = { Text("再输一次新密码") }, singleLine = true,
                         visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
-                    Text("修改成功后旧登录会失效，需要用新密码重新登录。", fontSize = 11.sp, color = Wx.Sub,
+                    Text("修改成功后旧的登录会失效，需要用新密码重新登录。", fontSize = 11.sp, color = Wx.Sub,
                         modifier = Modifier.padding(top = 8.dp))
                 }
             },
@@ -643,14 +645,14 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                                     // 内嵌服务重启时仍用本机保存的随机密码自动登录；改密成功后同步更新。
                                     val synced = LocalServer.syncPassword(ctx, vm.tokenStore.baseUrl, newPwd)
                                     if (!synced && TokenStore.isLoopbackBaseUrl(vm.tokenStore.baseUrl)) {
-                                        RoleplayLog.log(ctx, "LOCAL", "内嵌服务密码同步未命中（当前连接不是本进程内嵌服务）")
+                                        RoleplayLog.log(ctx, "LOCAL", "当前连接的是外部服务器，密码没有在这里同步，请用新密码重新登录。")
                                     }
                                     changePwdOpen = false
                                     vm.show("密码已修改，请重新登录")
                                     vm.logout()
                                     nav.navigate(Routes.LOGIN) { popUpTo(0) { inclusive = true } }
                                 }
-                                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
                             }
                             busy = false
                         }
@@ -686,14 +688,14 @@ fun SettingsScreen(vm: AppViewModel, nav: NavHostController) {
                 ) {
                     backendVersion?.let { version ->
                         Text(
-                            "后端版本：$version",
+                            "服务版本：$version",
                             fontSize = 14.sp, color = Wx.Text, textAlign = TextAlign.Center,
                             modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
                         )
                     }
                     // 仅 App 版本号这一行可连点；前 1–9 下不显示任何深度内容提示，第 10 下弹确认框。
                     Text(
-                        "App 版本号：${appVersion.ifBlank { "—" }}",
+                        "应用版本：${appVersion.ifBlank { "—" }}",
                         fontSize = 14.sp, color = Wx.Text, textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth()
                             .clickable {
@@ -848,7 +850,7 @@ private fun GenIntRow(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(label, fontSize = 13.5.sp, color = Wx.Text)
             Spacer(Modifier.width(6.dp))
-            Text("默认 $default", fontSize = 10.5.sp, color = Wx.Sub)
+            Text("默认 $default · 范围 ${range.first}–${range.last}", fontSize = 10.5.sp, color = Wx.Sub)
             Spacer(Modifier.weight(1f))
             if (value != null) {
                 Text("还原", fontSize = 11.sp, color = Wx.Sub, modifier = Modifier.clickable {

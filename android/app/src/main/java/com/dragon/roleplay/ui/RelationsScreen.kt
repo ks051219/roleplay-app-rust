@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -45,7 +47,7 @@ fun RelationsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     val a = o.optJSONArray("items"); items = (0 until (a?.length() ?: 0)).map { a!!.getJSONObject(it) }
                     val e = o.optJSONArray("events"); events = (0 until (e?.length() ?: 0)).map { e!!.getJSONObject(it) }
                 }
-                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
             }
         }
     }
@@ -73,7 +75,7 @@ fun RelationsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
             busy = false
             when (r) {
                 is ApiResult.Success -> { addOpen = false; reload(); vm.show("关系已保存") }
-                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
             }
         }
     }
@@ -82,22 +84,22 @@ fun RelationsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
         scope.launch {
             when (val r = vm.api.deleteRelation(cid, id)) {
                 is ApiResult.Success -> reload()
-                is ApiResult.Failure -> vm.show("${r.code}: ${r.message}")
+                is ApiResult.Failure -> vm.show("${userErrorText(r.code, r.message)}")
             }
         }
     }
 
-    PageScaffold("关系网", vm, nav, right = {
+    PageScaffold("她和其他人的关系", vm, nav, right = {
         TextButton(onClick = {
             editing = null; targetId = others.firstOrNull()?.id ?: ""; relationType = "认识"; summary = ""
             familiarity = "0"; trust = "0"; closeness = "0"; tension = "0"; addOpen = true
         }) { Text("新增", color = Wx.Green, fontSize = 12.sp) }
     }) { modifier ->
         Column(modifier.fillMaxSize().background(Wx.Bg).verticalScroll(rememberScrollState()).padding(12.dp)) {
-            Text("这里记录她对其他角色各自的态度和经历，是她的主观视角；聊天中会有证据时自动更新，也可以手动修正。", fontSize = 11.5.sp, color = Wx.Sub, lineHeight = 18.sp)
+            Text("这里记下她对别人的态度和经历，只是她自己的看法；聊天里出现明确依据时会自动更新，也可以手动修改。", fontSize = 11.5.sp, color = Wx.Sub, lineHeight = 18.sp)
             Spacer(Modifier.height(8.dp))
             if (items.isEmpty()) {
-                Text("还没有关系记录。群聊或用普通聊天提到其他角色后会逐步补上。", fontSize = 12.sp, color = Wx.Sub)
+                Text("还没有关系记录。用普通聊天提到其他角色后会逐步补上。", fontSize = 12.sp, color = Wx.Sub)
             }
             items.forEach { o ->
                 Column(Modifier.fillMaxWidth().padding(bottom = 8.dp).background(Color.White, RoundedCornerShape(14.dp)).clickable { fill(o) }.padding(12.dp)) {
@@ -111,7 +113,7 @@ fun RelationsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                 }
             }
             Spacer(Modifier.height(8.dp))
-            Text("变化时间线", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
+            Text("变化记录", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Wx.Text)
             if (events.isEmpty()) {
                 Text("还没有变化记录。手动新增、调整关系或聊天里出现关系变化后，会显示在这里。",
                     fontSize = 12.sp, color = Wx.Sub, modifier = Modifier.padding(top = 6.dp))
@@ -148,7 +150,7 @@ fun RelationsScreen(vm: AppViewModel, nav: NavHostController, cid: String) {
                     }
                     WxTextField(relationType, { relationType = it }, label = { Text("关系类型") }, singleLine = true,
                         modifier = Modifier.widthIn(max = dialogInputWidth("关系类型")))
-                    WxTextField(summary, { summary = it }, label = { Text("主观摘要 / 最近变化") }, minLines = 2)
+                    WxTextField(summary, { summary = it }, label = { Text("她怎么看对方 / 最近变化") }, minLines = 2)
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         WxTextField(familiarity, { familiarity = it.filter { c -> c.isDigit() || c == '.' } }, label = { Text("熟悉") }, singleLine = true, modifier = Modifier.weight(1f))
                         WxTextField(trust, { trust = it.filter { c -> c.isDigit() || c == '.' } }, label = { Text("信任") }, singleLine = true, modifier = Modifier.weight(1f))

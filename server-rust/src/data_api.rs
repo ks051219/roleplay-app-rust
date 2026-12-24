@@ -47,6 +47,7 @@ fn world_row(row: &rusqlite::Row<'_>) -> Result<Value, rusqlite::Error> {
         "probability": row.get::<_, i64>("probability").unwrap_or(100),
         "depth": row.get::<_, i64>("insert_depth").unwrap_or(4),
         "insert_position": row.get::<_, i64>("insert_position").unwrap_or(0),
+        "insert_role": row.get::<_, String>("insert_role").unwrap_or_else(|_| "system".to_string()),
         "group": row.get::<_, String>("group_name").unwrap_or_default(),
         "group_weight": row.get::<_, i64>("group_weight").unwrap_or(100),
         "created_at": row.get::<_, String>("created_at")?,
@@ -205,11 +206,15 @@ fn clean_world_input(data: &Value, existing: Option<&Value>) -> Result<Value, Ap
     if !(0..=100).contains(&depth) { return Err(ApiError::validation("depth out of range")); }
     let insert_position = n("insert_position").or_else(|| existing.and_then(|e| e.get("insert_position")).and_then(Value::as_i64)).unwrap_or(0);
     if !(0..=7).contains(&insert_position) { return Err(ApiError::validation("insert_position out of range")); }
+    let role_value = data.get("insert_role").filter(|v| !v.is_null())
+        .or_else(|| data.get("role").filter(|v| !v.is_null()))
+        .or_else(|| existing.and_then(|e| e.get("insert_role")).filter(|v| !v.is_null()));
+    let insert_role = normalize_world_insert_role(role_value);
     let group: String = s("group").or_else(|| existing.and_then(|e| e.get("group")).and_then(Value::as_str)).unwrap_or("").trim().chars().take(100).collect();
     let group_weight = n("group_weight").or_else(|| existing.and_then(|e| e.get("group_weight")).and_then(Value::as_i64)).unwrap_or(100);
     if !(1..=10000).contains(&group_weight) { return Err(ApiError::validation("group_weight out of range")); }
     Ok(json!({"uid": uid, "keys": keys, "content": content, "constant": constant, "disabled": disabled, "position": position, "scan_depth": scan_depth, "comment": comment,
-        "keysecondary": keysecondary, "selective": selective, "selective_logic": selective_logic, "probability": probability, "depth": depth, "insert_position": insert_position, "group": group, "group_weight": group_weight}))
+        "keysecondary": keysecondary, "selective": selective, "selective_logic": selective_logic, "probability": probability, "depth": depth, "insert_position": insert_position, "insert_role": insert_role, "group": group, "group_weight": group_weight}))
 }
 
 pub(crate) fn blue_budget(conn: &Connection, cid: &str) -> Result<i64, ApiError> {
@@ -232,13 +237,13 @@ pub async fn create_world_entry(State(state): State<AppState>, headers: HeaderMa
             return Err(ApiError::new(StatusCode::CONFLICT, "world_entry_uid_taken", "uid already exists for this character"));
         }
         let id = new_id("we"); let now = now_utc();
-        tx.execute("INSERT INTO world_entries(id,character_id,uid,keys_json,content,constant,disabled,position,scan_depth,comment,created_at,updated_at,keysecondary_json,selective,selective_logic,probability,insert_depth,insert_position,group_name,group_weight) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        tx.execute("INSERT INTO world_entries(id,character_id,uid,keys_json,content,constant,disabled,position,scan_depth,comment,created_at,updated_at,keysecondary_json,selective,selective_logic,probability,insert_depth,insert_position,insert_role,group_name,group_weight) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![id, cid, v["uid"].as_str().unwrap_or(""), serde_json::to_string(&v["keys"]).unwrap_or_else(|_| "[]".into()), v["content"].as_str().unwrap_or(""),
                 if v["constant"].as_bool().unwrap_or(false) {1} else {0}, if v["disabled"].as_bool().unwrap_or(false) {1} else {0},
                 v["position"].as_i64().unwrap_or(100), v["scan_depth"].as_i64().unwrap_or(4), v["comment"].as_str().unwrap_or(""), now, now,
                 serde_json::to_string(&v["keysecondary"]).unwrap_or_else(|_| "[]".into()), if v["selective"].as_bool().unwrap_or(false) {1} else {0},
                 v["selective_logic"].as_i64().unwrap_or(0), v["probability"].as_i64().unwrap_or(100), v["depth"].as_i64().unwrap_or(4),
-                v["insert_position"].as_i64().unwrap_or(0), v["group"].as_str().unwrap_or(""), v["group_weight"].as_i64().unwrap_or(100)])?;
+                v["insert_position"].as_i64().unwrap_or(0), v["insert_role"].as_str().unwrap_or("system"), v["group"].as_str().unwrap_or(""), v["group_weight"].as_i64().unwrap_or(100)])?;
         if v["constant"].as_bool().unwrap_or(false) { let _ = blue_budget(&tx, &cid)?; }
         tx.commit()?;
         let entry = conn.query_row("SELECT * FROM world_entries WHERE id = ?", params![id], world_row)?;
@@ -259,13 +264,13 @@ pub async fn patch_world_entry(State(state): State<AppState>, headers: HeaderMap
         if tx.query_row("SELECT 1 FROM world_entries WHERE character_id = ? AND uid = ? AND id <> ?", params![cid, uid, eid], |_| Ok(())).optional()?.is_some() {
             return Err(ApiError::new(StatusCode::CONFLICT, "world_entry_uid_taken", "uid already exists for this character"));
         }
-        tx.execute("UPDATE world_entries SET uid=?, keys_json=?, content=?, constant=?, disabled=?, position=?, scan_depth=?, comment=?, updated_at=?, keysecondary_json=?, selective=?, selective_logic=?, probability=?, insert_depth=?, insert_position=?, group_name=?, group_weight=? WHERE id=? AND character_id=?",
+        tx.execute("UPDATE world_entries SET uid=?, keys_json=?, content=?, constant=?, disabled=?, position=?, scan_depth=?, comment=?, updated_at=?, keysecondary_json=?, selective=?, selective_logic=?, probability=?, insert_depth=?, insert_position=?, insert_role=?, group_name=?, group_weight=? WHERE id=? AND character_id=?",
             params![uid, serde_json::to_string(&v["keys"]).unwrap_or_else(|_| "[]".into()), v["content"].as_str().unwrap_or(""),
                 if v["constant"].as_bool().unwrap_or(false) {1} else {0}, if v["disabled"].as_bool().unwrap_or(false) {1} else {0},
                 v["position"].as_i64().unwrap_or(100), v["scan_depth"].as_i64().unwrap_or(4), v["comment"].as_str().unwrap_or(""), now_utc(),
                 serde_json::to_string(&v["keysecondary"]).unwrap_or_else(|_| "[]".into()), if v["selective"].as_bool().unwrap_or(false) {1} else {0},
                 v["selective_logic"].as_i64().unwrap_or(0), v["probability"].as_i64().unwrap_or(100), v["depth"].as_i64().unwrap_or(4),
-                v["insert_position"].as_i64().unwrap_or(0), v["group"].as_str().unwrap_or(""), v["group_weight"].as_i64().unwrap_or(100), eid, cid])?;
+                v["insert_position"].as_i64().unwrap_or(0), v["insert_role"].as_str().unwrap_or("system"), v["group"].as_str().unwrap_or(""), v["group_weight"].as_i64().unwrap_or(100), eid, cid])?;
         if v["constant"].as_bool().unwrap_or(false) { let _ = blue_budget(&tx, &cid)?; }
         tx.commit()?;
         let entry = conn.query_row("SELECT * FROM world_entries WHERE id = ?", params![eid], world_row)?;
@@ -406,6 +411,7 @@ pub async fn export_world_entries(State(state): State<AppState>, headers: Header
                 "useProbability": true,
                 "depth": row.get("depth").cloned().unwrap_or(json!(4)),
                 "position": row.get("insert_position").cloned().unwrap_or(json!(0)),
+                "role": row.get("insert_role").cloned().unwrap_or(json!("system")),
                 "group": row.get("group").cloned().unwrap_or(json!("")),
                 "groupWeight": row.get("group_weight").cloned().unwrap_or(json!(100)),
             }));
@@ -431,8 +437,26 @@ pub(crate) struct ParsedWorldEntry {
     pub probability: i64,
     pub depth: i64,
     pub insert_position: i64,
+    pub insert_role: String,
     pub group: String,
     pub group_weight: i64,
+}
+
+/// 统一深度插入角色：接受 system/user/assistant、字符串 "0"/"1"/"2" 与数字 0/1/2；未知值按 system。
+pub(crate) fn normalize_world_insert_role(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "user" | "1" => "user",
+            "assistant" | "2" => "assistant",
+            _ => "system",
+        }.to_string(),
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(1) => "user".to_string(),
+            Some(2) => "assistant".to_string(),
+            _ => "system".to_string(),
+        },
+        _ => "system".to_string(),
+    }
 }
 
 /// 解析酒馆世界书条目：key/keys、content、constant、order/position、scanDepth/scan_depth、
@@ -469,9 +493,10 @@ pub(crate) fn parse_world_entry(raw: &Value, idx: usize) -> Option<ParsedWorldEn
     let depth = obj.get("depth").and_then(Value::as_i64).unwrap_or(4).clamp(0, 100);
     let raw_pos = obj.get("position").and_then(Value::as_i64).unwrap_or(0);
     let insert_position = if (0..=7).contains(&raw_pos) { raw_pos } else { 0 };
+    let insert_role = normalize_world_insert_role(obj.get("role"));
     let group = obj.get("group").and_then(Value::as_str).unwrap_or("").trim().chars().take(100).collect();
     let group_weight = obj.get("groupWeight").and_then(Value::as_i64).or_else(|| obj.get("group_weight").and_then(Value::as_i64)).unwrap_or(100).clamp(1, 10000);
-    Some(ParsedWorldEntry { uid, keys, content, constant, disabled, position, scan_depth, comment, keysecondary, selective, selective_logic, probability, depth, insert_position, group, group_weight })
+    Some(ParsedWorldEntry { uid, keys, content, constant, disabled, position, scan_depth, comment, keysecondary, selective, selective_logic, probability, depth, insert_position, insert_role, group, group_weight })
 }
 
 /// 同一角色内 uid 冲突时按现有规则追加 -2/-3…；结果不超过 64 字。
@@ -506,9 +531,9 @@ pub async fn import_world_entries(State(state): State<AppState>, headers: Header
             let Some(e) = parse_world_entry(raw, idx) else { continue; };
             let uid = unique_world_uid(&tx, &cid, &e.uid)?;
             let id = new_id("we"); let now = now_utc();
-            tx.execute("INSERT INTO world_entries(id,character_id,uid,keys_json,content,constant,disabled,position,scan_depth,comment,created_at,updated_at,keysecondary_json,selective,selective_logic,probability,insert_depth,insert_position,group_name,group_weight) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            tx.execute("INSERT INTO world_entries(id,character_id,uid,keys_json,content,constant,disabled,position,scan_depth,comment,created_at,updated_at,keysecondary_json,selective,selective_logic,probability,insert_depth,insert_position,insert_role,group_name,group_weight) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 params![id, cid, uid, serde_json::to_string(&e.keys).unwrap_or_else(|_| "[]".into()), e.content, if e.constant {1} else {0}, if e.disabled {1} else {0}, e.position, e.scan_depth, e.comment, now, now,
-                    serde_json::to_string(&e.keysecondary).unwrap_or_else(|_| "[]".into()), if e.selective {1} else {0}, e.selective_logic, e.probability, e.depth, e.insert_position, e.group, e.group_weight])?;
+                    serde_json::to_string(&e.keysecondary).unwrap_or_else(|_| "[]".into()), if e.selective {1} else {0}, e.selective_logic, e.probability, e.depth, e.insert_position, e.insert_role, e.group, e.group_weight])?;
             imported += 1;
             if e.disabled { imported_disabled += 1; }
         }
@@ -1117,3 +1142,21 @@ pub(crate) fn growth_on_turn_done(tx: &rusqlite::Transaction<'_>, cid: &str) -> 
 }
 
 fn env_i64_pub(name: &str, default: i64) -> i64 { std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default) }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_world_input_null_insert_role_falls_back_to_role() {
+        let data = json!({"uid": "u-role-null", "content": "测试内容", "insert_role": null, "role": "2"});
+        let v = clean_world_input(&data, None).unwrap();
+        assert_eq!(v["insert_role"], json!("assistant"), "insert_role 显式 null 时应回退到 role");
+        for (raw, want) in [(json!("0"), "system"), (json!("1"), "user"), (json!("2"), "assistant"), (json!(1), "user"), (json!(2), "assistant")] {
+            let data = json!({"uid": "u-role-num", "content": "测试内容", "role": raw});
+            let v = clean_world_input(&data, None).unwrap();
+            assert_eq!(v["insert_role"], json!(want));
+        }
+    }
+}

@@ -1,5 +1,7 @@
 package com.dragon.roleplay.ui
 
+import com.dragon.roleplay.core.userErrorText
+
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -29,6 +31,11 @@ import com.dragon.roleplay.data.Models
 import com.dragon.roleplay.data.QuickReply
 import com.dragon.roleplay.data.RegexResultCache
 import com.dragon.roleplay.data.RegexRule
+import com.dragon.roleplay.data.RegexRulesLoadState
+import com.dragon.roleplay.data.canEditRegexRules
+import com.dragon.roleplay.data.mergeRegexRules
+import com.dragon.roleplay.data.regexRulesSaveBlockedMessage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -53,6 +60,15 @@ class AppViewModel(
 ) : ViewModel() {
     private val _token = MutableStateFlow(tokenStore.token)
     val token: StateFlow<String?> = _token
+
+    /** 内嵌本机服务启动中：为 true 时 AppNav 只显示等待页，不挂载业务页面也不发 API 请求。 */
+    private val _localServerStarting = MutableStateFlow(false)
+    val localServerStarting: StateFlow<Boolean> = _localServerStarting
+
+    /** 仅由 MainActivity 在 UI 线程置位；成功时必须在 onLogin 更新 token/baseUrl 之后复位。 */
+    fun setLocalServerStarting(starting: Boolean) {
+        _localServerStarting.value = starting
+    }
 
     /** 每次回到前台递增；聊天页据此在断线状态下自动拉一次历史。 */
     private val _resumeTick = MutableStateFlow(0)
@@ -145,7 +161,7 @@ class AppViewModel(
                     if (AdultModePolicy.shouldDisableGlobal(_adultUnlocked.value, serverGlobal)) {
                         when (val p = api.patchSettings(nsfwGlobalEnabled = false)) {
                             is ApiResult.Success -> Unit
-                            is ApiResult.Failure -> show("关闭全局深度内容开关失败：${p.code}: ${p.message}")
+                            is ApiResult.Failure -> show("关闭全局深度内容开关失败：${userErrorText(p.code, p.message)}")
                         }
                     }
                 }
@@ -172,21 +188,129 @@ class AppViewModel(
         quickReplies[cid] = list
     }
 
-    /** 显示层正则规则（全局、本机）；只影响聊天气泡渲染。 */
+    /** 显示层正则规则：全局规则在前、当前角色规则在后的合并结果；只影响聊天显示。 */
     private val _regexRules = MutableStateFlow<List<RegexRule>>(emptyList())
     val regexRules: StateFlow<List<RegexRule>> = _regexRules
+
+    /** 真正的全局规则（本机独立键 global_rules），对所有角色和聊天生效。 */
+    private val _globalRegexRules = MutableStateFlow<List<RegexRule>>(emptyList())
+    val globalRegexRules: StateFlow<List<RegexRule>> = _globalRegexRules
+
+    /** 当前角色专属规则（rules:<角色id>），未选中角色时为空。 */
+    private val _characterRegexRules = MutableStateFlow<List<RegexRule>>(emptyList())
+    val characterRegexRules: StateFlow<List<RegexRule>> = _characterRegexRules
+
     private var regexRulesOwner: String? = null
     private var regexRulesLoadSeq = 0L
+    private var globalRegexRulesLoadSeq = 0L
 
-    fun setRegexRules(rules: List<RegexRule>) {
-        regexRulesLoadSeq++
-        _regexRules.value = rules
-        val cid = _characterId.value
-        if (cid != null) {
-            regexRulesOwner = cid
-            regexStore.save(cid, rules)
+    /** 全局规则加载状态：初始 IDLE/未加载，只有成功加载后才为 LOADED。 */
+    private val _globalRegexLoadState = MutableStateFlow(RegexRulesLoadState.IDLE)
+    val globalRegexLoadState: StateFlow<RegexRulesLoadState> = _globalRegexLoadState
+
+    /** 当前角色规则加载状态：未选角色/清空/退出为 IDLE，切换或重载时为 LOADING。 */
+    private val _characterRegexLoadState = MutableStateFlow(RegexRulesLoadState.IDLE)
+    val characterRegexLoadState: StateFlow<RegexRulesLoadState> = _characterRegexLoadState
+
+    private fun loadGlobalRegexRules() {
+        _globalRegexLoadState.value = RegexRulesLoadState.LOADING
+        val loadSeq = ++globalRegexRulesLoadSeq
+        viewModelScope.launch {
+            val result = runCatching { withContext(Dispatchers.IO) { regexStore.loadGlobal() } }
+            // 序号过期：旧加载结果不得改动规则列表，也不得把状态置为 LOADED。
+            if (loadSeq != globalRegexRulesLoadSeq) return@launch
+            result.fold(
+                onSuccess = { rules ->
+                    _globalRegexRules.value = rules
+                    _globalRegexLoadState.value = RegexRulesLoadState.LOADED
+                    publishMergedRegexRules()
+                },
+                onFailure = { error ->
+                    if (error is CancellationException) throw error
+                    _globalRegexLoadState.value = RegexRulesLoadState.FAILED
+                },
+            )
         }
+    }
+
+    fun retryLoadGlobalRegexRules() {
+        loadGlobalRegexRules()
+    }
+
+    private fun loadCharacterRegexRules(id: String) {
+        _characterRegexLoadState.value = RegexRulesLoadState.LOADING
+        val loadSeq = ++regexRulesLoadSeq
+        viewModelScope.launch {
+            val result = runCatching { withContext(Dispatchers.IO) { regexStore.load(id) } }
+            // 序号过期或已切换角色：不得覆盖新角色状态，也不得把加载状态置为 LOADED。
+            if (loadSeq != regexRulesLoadSeq || _characterId.value != id) return@launch
+            result.fold(
+                onSuccess = { rules ->
+                    _characterRegexRules.value = rules
+                    regexRulesOwner = id
+                    _characterRegexLoadState.value = RegexRulesLoadState.LOADED
+                    publishMergedRegexRules()
+                },
+                onFailure = { error ->
+                    if (error is CancellationException) throw error
+                    _characterRegexLoadState.value = RegexRulesLoadState.FAILED
+                },
+            )
+        }
+    }
+
+    fun retryLoadCharacterRegexRules() {
+        val cid = _characterId.value ?: return
+        loadCharacterRegexRules(cid)
+    }
+
+    private fun publishMergedRegexRules() {
+        _regexRules.value = mergeRegexRules(_globalRegexRules.value, _characterRegexRules.value)
         RegexResultCache.clear()
+    }
+
+    private fun rejectUnlessRegexRulesLoaded(state: RegexRulesLoadState): Boolean {
+        if (canEditRegexRules(state)) return true
+        show(regexRulesSaveBlockedMessage(state) ?: "规则还在加载，请稍后再试")
+        return false
+    }
+
+    /** 保存全局规则：尚未加载成功时拒绝并提示；成功时仅写独立全局键，不写当前角色键。返回是否保存成功。 */
+    fun setGlobalRegexRules(rules: List<RegexRule>): Boolean {
+        if (!rejectUnlessRegexRulesLoaded(_globalRegexLoadState.value)) return false
+        globalRegexRulesLoadSeq++
+        _globalRegexRules.value = rules
+        regexStore.saveGlobal(rules)
+        publishMergedRegexRules()
+        return true
+    }
+
+    /** 保存当前角色规则：仅在已选中角色且该角色规则已加载成功时写入该角色键；全局规则仍保留在最前。返回是否保存成功。 */
+    fun setCharacterRegexRules(rules: List<RegexRule>): Boolean {
+        val cid = _characterId.value
+        if (cid == null) {
+            show("先选择一个角色，再保存当前角色规则")
+            return false
+        }
+        if (!rejectUnlessRegexRulesLoaded(_characterRegexLoadState.value)) return false
+        if (regexRulesOwner != cid) {
+            show("规则还在加载，请稍后再试")
+            return false
+        }
+        regexRulesLoadSeq++
+        _characterRegexRules.value = rules
+        regexRulesOwner = cid
+        regexStore.save(cid, rules)
+        publishMergedRegexRules()
+        return true
+    }
+
+    private fun clearActiveCharacterRegexRules() {
+        regexRulesLoadSeq++
+        regexRulesOwner = null
+        _characterRegexRules.value = emptyList()
+        _characterRegexLoadState.value = RegexRulesLoadState.IDLE
+        publishMergedRegexRules()
     }
 
     fun chatMode(cid: String): String = chatModeStore.mode(cid)
@@ -207,6 +331,11 @@ class AppViewModel(
 
     private val _toast = MutableStateFlow<String?>(null)
     val toast: StateFlow<String?> = _toast
+
+    init {
+        // 全局规则独立于角色：应用启动即可加载，未选角色时管理页也能查看和修改。
+        loadGlobalRegexRules()
+    }
 
     /** 通知点开时由 MainActivity 写入，AppNav 消费后直达对应聊天。 */
     val pendingOpenChat = MutableStateFlow<String?>(null)
@@ -235,6 +364,7 @@ class AppViewModel(
         tokenStore.clearToken()
         _token.value = null
         _characterId.value = null
+        clearActiveCharacterRegexRules()
         show("登录已过期，请重新登录")
     }
 
@@ -242,27 +372,26 @@ class AppViewModel(
         tokenStore.clearToken()
         _token.value = null
         _characterId.value = null
+        clearActiveCharacterRegexRules()
     }
 
     fun selectCharacter(id: String) {
         _characterId.value = id
-        // 规则属于其它角色时先清空，避免新角色首帧短暂套用上一个角色的正则。
+        // 切换/重载一开始就标记为加载中，禁止把旧角色或空列表当成可编辑的当前角色规则。
+        _characterRegexLoadState.value = RegexRulesLoadState.LOADING
+        // 全局规则始终保留；规则属于其它角色时先清空角色专属规则，避免新角色首帧套用上一个角色的正则。
         if (regexRulesOwner != id) {
-            _regexRules.value = emptyList()
+            _characterRegexRules.value = emptyList()
             regexRulesOwner = id
+            publishMergedRegexRules()
         }
-        val loadSeq = ++regexRulesLoadSeq
-        // 先同步切换角色 id；正则规则从磁盘读取与 JSON 解析移到 IO，完成后再回主线程落地。
-        viewModelScope.launch {
-            val rules = withContext(Dispatchers.IO) { regexStore.load(id) }
-            if (loadSeq != regexRulesLoadSeq || _characterId.value != id) return@launch
-            _regexRules.value = rules
-            regexRulesOwner = id
-        }
+        // 角色规则从磁盘读取与 JSON 解析移到 IO，加载成功且序号/角色仍匹配才落地并标记 LOADED。
+        loadCharacterRegexRules(id)
     }
 
     fun clearCharacter() {
         _characterId.value = null
+        clearActiveCharacterRegexRules()
     }
 
     fun show(text: String) { _toast.value = text }
